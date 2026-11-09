@@ -3,6 +3,7 @@ import json
 import base64
 import logging
 import re
+from typing import Optional, Dict, Tuple, List, Any
 from contextlib import AsyncExitStack
 import httpx
 from fastapi import HTTPException
@@ -200,10 +201,16 @@ class MCPConnectionManager:
         instance = cls(excluded_tools=excluded_tools)
         return instance, server_config
 
-    async def connect_all_from_config(self, config_dict: dict, ignore_connection_errors: bool = False):
+    async def connect_all_from_config(self, config_dict: Any, ignore_connection_errors: bool = False):
         """Helper for the FastAPI server to connect multiple servers at once."""
-        for name, config in config_dict.items():
-            await self.add_server(name, config, skip_rebuild=True, raise_on_error=not ignore_connection_errors)
+        if isinstance(config_dict, list):
+            for item in config_dict:
+                if isinstance(item, dict):
+                    name = item.get("id") or item.get("name") or "unnamed"
+                    await self.add_server(name, item, skip_rebuild=True, raise_on_error=not ignore_connection_errors)
+        elif isinstance(config_dict, dict):
+            for name, config in config_dict.items():
+                await self.add_server(name, config, skip_rebuild=True, raise_on_error=not ignore_connection_errors)
         self._rebuild_state()
 
     async def add_server(self, name: str, config: dict, skip_rebuild=False, raise_on_error: bool = True):
