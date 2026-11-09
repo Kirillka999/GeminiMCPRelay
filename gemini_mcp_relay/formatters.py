@@ -53,8 +53,22 @@ def parse_request_payload(payload: dict) -> tuple[list[types.Content], types.Gen
     contents = unsquash_contents(contents)
         
     config = None
-    if "generationConfig" in payload:
-        config = types.GenerateContentConfig.model_validate(payload["generationConfig"])
+    raw_cfg = payload.get("generationConfig") or payload.get("config")
+    if raw_cfg:
+        # Google GenAI SDK bugfix: Google API rejects requests if both `thinkingLevel` and `includeThoughts`
+        # are serialized simultaneously into protobuf ('_include_thoughts is already set. Cannot set includeThoughts').
+        # If thinkingLevel or thinkingBudget is set, drop redundant includeThoughts.
+        if isinstance(raw_cfg, dict):
+            raw_cfg = dict(raw_cfg)
+            th = raw_cfg.get("thinkingConfig") or raw_cfg.get("thinking_config")
+            if isinstance(th, dict):
+                th = dict(th)
+                if ("thinkingLevel" in th or "thinking_level" in th) and ("includeThoughts" in th or "include_thoughts" in th):
+                    th.pop("includeThoughts", None)
+                    th.pop("include_thoughts", None)
+                raw_cfg["thinkingConfig"] = th
+                raw_cfg.pop("thinking_config", None)
+        config = types.GenerateContentConfig.model_validate(raw_cfg)
     else:
         config = types.GenerateContentConfig()
         
