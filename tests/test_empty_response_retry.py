@@ -4,6 +4,7 @@ from types import SimpleNamespace
 import httpx
 from google.genai import types
 
+from gemini_mcp_relay.formatters import parse_request_payload
 from gemini_mcp_relay.orchestrator import generate_content_loop, stream_generate_content_loop
 from gemini_mcp_relay.server.api import _initialize_client_and_config
 
@@ -143,6 +144,15 @@ class EmptyResponseRetryTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(routed_state.get("model"), "gemini-4-hydrogen")
         finally:
             await client.aio.aclose()
+
+    def test_parse_request_payload_preserves_include_thoughts_with_thinking_level(self):
+        _, config = parse_request_payload({
+            "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+            "config": {"thinkingConfig": {"thinkingLevel": "HIGH", "includeThoughts": True}},
+        })
+        self.assertIsNotNone(config.thinking_config)
+        self.assertTrue(config.thinking_config.include_thoughts)
+        self.assertEqual(str(config.thinking_config.thinking_level.value), "HIGH")
 
 
 if __name__ == "__main__":

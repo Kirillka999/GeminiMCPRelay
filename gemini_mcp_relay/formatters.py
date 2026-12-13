@@ -55,17 +55,25 @@ def parse_request_payload(payload: dict) -> tuple[list[types.Content], types.Gen
     config = None
     raw_cfg = payload.get("generationConfig") or payload.get("config")
     if raw_cfg:
-        # Google GenAI SDK bugfix: Google API rejects requests if both `thinkingLevel` and `includeThoughts`
-        # are serialized simultaneously into protobuf ('_include_thoughts is already set. Cannot set includeThoughts').
-        # If thinkingLevel or thinkingBudget is set, drop redundant includeThoughts.
+        # Normalize snake_case thinking_config/include_thoughts keys without dropping includeThoughts,
+        # so upstream proxies still stream thought parts when MCP tools are enabled.
         if isinstance(raw_cfg, dict):
             raw_cfg = dict(raw_cfg)
             th = raw_cfg.get("thinkingConfig") or raw_cfg.get("thinking_config")
             if isinstance(th, dict):
                 th = dict(th)
-                if ("thinkingLevel" in th or "thinking_level" in th) and ("includeThoughts" in th or "include_thoughts" in th):
-                    th.pop("includeThoughts", None)
+                if "include_thoughts" in th and "includeThoughts" not in th:
+                    th["includeThoughts"] = th.pop("include_thoughts")
+                else:
                     th.pop("include_thoughts", None)
+                if "thinking_level" in th and "thinkingLevel" not in th:
+                    th["thinkingLevel"] = th.pop("thinking_level")
+                else:
+                    th.pop("thinking_level", None)
+                if "thinking_budget" in th and "thinkingBudget" not in th:
+                    th["thinkingBudget"] = th.pop("thinking_budget")
+                else:
+                    th.pop("thinking_budget", None)
                 raw_cfg["thinkingConfig"] = th
                 raw_cfg.pop("thinking_config", None)
         config = types.GenerateContentConfig.model_validate(raw_cfg)
