@@ -171,5 +171,23 @@ def normalize_tool_schema(raw_schema: dict | None) -> dict:
     input_schema = _transform_schema(raw_schema)
     if "type" not in input_schema:
         input_schema["type"] = "object"
-        
+
     return input_schema
+
+
+def normalize_openai_tool_schema(raw_schema: dict | None) -> dict:
+    """
+    Normalizes a JSON schema provided by an MCP server for OpenAI-compatible
+    `tools[].function.parameters` without converting standard JSON Schema type
+    arrays into Gemini-specific `nullable` flags.
+    """
+    if not raw_schema or not isinstance(raw_schema, dict):
+        return {"type": "object", "properties": {}}
+
+    schema = dict(raw_schema)
+    if "type" not in schema:
+        schema["type"] = "object"
+    if schema.get("type") == "object" and "properties" not in schema:
+        schema["properties"] = {}
+    return schema
+

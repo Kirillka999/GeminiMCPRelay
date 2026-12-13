@@ -20,6 +20,7 @@ app.add_middleware(
     allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=["x-routed-model", "x-routed-proxy", "x-fallback-provider", "retry-after"],
 )
 
 app.include_router(router)

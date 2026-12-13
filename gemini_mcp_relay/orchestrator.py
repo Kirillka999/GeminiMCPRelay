@@ -9,6 +9,25 @@ from google.genai._extra_utils import (
 
 logger = logging.getLogger(__name__)
 
+
+def _is_part_meaningful(part) -> bool:
+    """Return True if a Gemini response Part contains non-whitespace text or non-text payload."""
+    text = getattr(part, "text", None)
+    if isinstance(text, str) and text.strip():
+        return True
+    for attr in (
+        "inline_data",
+        "file_data",
+        "executable_code",
+        "code_execution_result",
+        "function_call",
+        "function_response",
+    ):
+        if getattr(part, attr, None) is not None:
+            return True
+    return False
+
+
 async def execute_single_tool(
     fc: types.FunctionCall,
     adapters_map: dict,
@@ -127,18 +146,38 @@ async def generate_content_loop(
                 ]
             )
         
-        # Workaround for Gemini empty text response bug
+        # Workaround for Gemini empty response bug (0 parts, empty text, whitespace-only text, etc.)
         is_empty_response = False
-        if fix_gemini_empty_response and not response.function_calls:
-            if response.candidates and response.candidates[0].content and response.candidates[0].content.parts:
-                parts = response.candidates[0].content.parts
-                if len(parts) == 1 and getattr(parts[0], "text", None) == "":
-                    if retry_count < max_retries:
-                        retry_count += 1
-                        is_empty_response = True
-                        logger.warning(f"Empty text response received from Gemini API. Retrying ({retry_count}/{max_retries})...")
-                    else:
-                        logger.error("Max retries reached for empty text response workaround.")
+        parts = (
+            response.candidates[0].content.parts
+            if response.candidates and response.candidates[0].content and response.candidates[0].content.parts
+            else []
+        )
+        has_meaningful_output = bool(response.function_calls) or any(_is_part_meaningful(p) for p in parts)
+        if fix_gemini_empty_response and not has_meaningful_output:
+            if retry_count < max_retries:
+                retry_count += 1
+                is_empty_response = True
+                logger.warning(f"Empty response received from Gemini API (parts={len(parts)}). Retrying ({retry_count}/{max_retries})...")
+            else:
+                logger.error("Max retries reached for empty response workaround.")
+                accumulated_parts.append(
+                    types.Part.from_text(
+                        text=f"\n\n⚠️ **Error generating response:** Upstream model returned an empty response after {max_retries} retries."
+                    )
+                )
+                return types.GenerateContentResponse(
+                    candidates=[
+                        types.Candidate(
+                            index=0,
+                            finish_reason=types.FinishReason.STOP,
+                            content=types.Content(
+                                role="model",
+                                parts=accumulated_parts
+                            )
+                        )
+                    ]
+                )
 
         if is_empty_response:
             continue
@@ -240,16 +279,38 @@ async def stream_generate_content_loop(
             yield error_chunk
             return
 
-        # Workaround for Gemini empty text response bug
+        # Workaround for Gemini empty response bug (0 chunks, empty parts, empty/whitespace text, etc.)
         is_empty_response = False
-        if fix_gemini_empty_response and not function_calls_to_process:
-            if len(model_parts_this_turn) == 1 and getattr(model_parts_this_turn[0], "text", None) == "":
-                if retry_count < max_retries:
-                    retry_count += 1
-                    is_empty_response = True
-                    logger.warning(f"Empty text response received from Gemini API in stream. Retrying ({retry_count}/{max_retries})...")
-                else:
-                    logger.error("Max retries reached for empty text response workaround in stream.")
+        has_meaningful_output = bool(function_calls_to_process) or any(
+            _is_part_meaningful(p) for p in model_parts_this_turn
+        )
+        if fix_gemini_empty_response and not has_meaningful_output:
+            if retry_count < max_retries:
+                retry_count += 1
+                is_empty_response = True
+                logger.warning(
+                    f"Empty response received from Gemini API in stream (chunks={len(chunks_this_turn)}, parts={len(model_parts_this_turn)}). "
+                    f"Retrying ({retry_count}/{max_retries})..."
+                )
+            else:
+                logger.error("Max retries reached for empty response workaround in stream.")
+                yield types.GenerateContentResponse(
+                    candidates=[
+                        types.Candidate(
+                            index=0,
+                            finish_reason=types.FinishReason.STOP,
+                            content=types.Content(
+                                role="model",
+                                parts=[
+                                    types.Part.from_text(
+                                        text=f"\n\n⚠️ **Error generating response:** Upstream model returned an empty response after {max_retries} retries."
+                                    )
+                                ],
+                            ),
+                        )
+                    ]
+                )
+                return
 
         if is_empty_response:
             continue

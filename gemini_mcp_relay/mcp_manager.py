@@ -13,7 +13,7 @@ from mcp import ClientSession
 from mcp.client.sse import sse_client
 from mcp.client.streamable_http import streamable_http_client
 
-from gemini_mcp_relay.formatters import normalize_tool_schema
+from gemini_mcp_relay.formatters import normalize_tool_schema, normalize_openai_tool_schema
 
 logger = logging.getLogger(__name__)
 
@@ -173,6 +173,7 @@ class MCPConnectionManager:
         self.servers = {}  # name -> ServerState
         self.adapters_map = {}
         self.mcp_declarations = []
+        self.openai_tools = []
         self.raw_tools = []
         
     def _on_excluded_tools_changed(self):
@@ -285,16 +286,23 @@ class MCPConnectionManager:
     def get_tools(self, server_name: str = None) -> list[dict]:
         """
         Returns a list of active tools, optionally filtered by a specific server.
-        The tools are returned as dictionaries containing 'serverName', 'name', 
+        The tools are returned as dictionaries containing 'serverName', 'name',
         'description', and 'parameters' (JSON schema).
         """
         if not server_name:
             return self.raw_tools
         return [t for t in self.raw_tools if t["serverName"] == server_name]
 
+    def get_openai_tools(self) -> list[dict]:
+        """
+        Returns active tools formatted as OpenAI Chat Completions `tools` entries.
+        """
+        return list(self.openai_tools)
+
     def _rebuild_state(self):
         self.adapters_map.clear()
         self.mcp_declarations.clear()
+        self.openai_tools.clear()
         self.raw_tools.clear()
         
         server_data, tool_name_counts = self._gather_servers_data(self.excluded_tools)
@@ -352,12 +360,14 @@ class MCPConnectionManager:
                 
                 raw_schema = getattr(tool, "inputSchema", getattr(tool, "input_schema", None))
                 input_schema = normalize_tool_schema(raw_schema)
+                openai_schema = normalize_openai_tool_schema(raw_schema)
 
                 self._append_tool_declarations(
                     mapped_name=mapped_name,
                     description=tool.description or "",
                     schema=input_schema,
-                    server_name=server_name
+                    server_name=server_name,
+                    openai_schema=openai_schema,
                 )
 
             list_name = f"{safe_name}_list_resources" if tool_name_counts.get("list_resources", 0) > 1 else "list_resources"
@@ -388,14 +398,23 @@ class MCPConnectionManager:
                     server_name=server_name
                 )
 
-    def _append_tool_declarations(self, mapped_name: str, description: str, schema: dict, server_name: str):
+    def _append_tool_declarations(self, mapped_name: str, description: str, schema: dict, server_name: str, openai_schema: dict | None = None):
         decl = types.FunctionDeclaration(
             name=mapped_name,
             description=description,
             parameters_json_schema=schema
         )
         self.mcp_declarations.append(decl)
-        
+
+        self.openai_tools.append({
+            "type": "function",
+            "function": {
+                "name": mapped_name,
+                "description": description or "",
+                "parameters": openai_schema if openai_schema is not None else schema,
+            },
+        })
+
         self.raw_tools.append({
             "serverName": server_name,
             "name": mapped_name,

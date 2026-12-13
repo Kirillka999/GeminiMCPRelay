@@ -3,10 +3,11 @@ import json
 import logging
 import base64
 import asyncio
+from urllib.parse import urlparse
 import httpx
 from typing import Optional
 from fastapi import APIRouter, Request, HTTPException, WebSocket, WebSocketDisconnect
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 
 from google import genai
 from google.genai import types
@@ -14,6 +15,12 @@ from google.genai import types
 from gemini_mcp_relay.mcp_manager import MCPConnectionManager
 from gemini_mcp_relay.formatters import parse_request_payload, convert_bytes_to_b64
 from gemini_mcp_relay.orchestrator import generate_content_loop, stream_generate_content_loop
+from gemini_mcp_relay.openai_orchestrator import (
+    OpenAIUpstreamError,
+    inject_openai_tools,
+    openai_chat_completions_loop,
+    stream_openai_chat_completions_loop,
+)
 from gemini_mcp_relay.server.task_store import task_store, BufferedTask
 
 logger = logging.getLogger(__name__)
@@ -54,7 +61,13 @@ async def list_mcp_tools(request: Request):
         logger.error(f"Error fetching MCP tools: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail=str(e))
 
-def _initialize_client_and_config(api_key: str, base_url: str, payload: dict, mcp_declarations: list) -> tuple:
+def _initialize_client_and_config(
+    api_key: str,
+    base_url: str,
+    payload: dict,
+    mcp_declarations: list,
+    routed_model_ref: Optional[dict] = None,
+) -> tuple:
     contents, config = parse_request_payload(payload)
 
     if mcp_declarations:
@@ -63,7 +76,18 @@ def _initialize_client_and_config(api_key: str, base_url: str, payload: dict, mc
             config.tools = []
         config.tools.append(mcp_tool)
 
-    http_opts = types.HttpOptions(base_url=base_url) if base_url else None
+    http_kwargs: dict = {}
+    if base_url:
+        http_kwargs["base_url"] = base_url
+    if routed_model_ref is not None:
+        async def _capture_routed_model(response: httpx.Response):
+            routed = response.headers.get("x-routed-model")
+            if routed:
+                routed_model_ref["model"] = routed
+
+        http_kwargs["async_client_args"] = {"event_hooks": {"response": [_capture_routed_model]}}
+
+    http_opts = types.HttpOptions(**http_kwargs) if http_kwargs else None
     client = genai.Client(
         api_key=api_key,
         http_options=http_opts
@@ -152,12 +176,18 @@ async def handle_stream_generate_content(model_name: str, request: Request):
     async def event_generator():
         manager, parsed_config = MCPConnectionManager.from_http_headers(mcp_header, excluded_header)
         from gemini_mcp_relay.formatters import convert_bytes_to_b64
+        client = None
+        routed_state: dict[str, str] = {}
         try:
             await manager.connect_all_from_config(parsed_config, ignore_connection_errors=True)
-            client, contents, config = _initialize_client_and_config(api_key, base_url, payload, manager.mcp_declarations)
-            
+            client, contents, config = _initialize_client_and_config(
+                api_key, base_url, payload, manager.mcp_declarations, routed_model_ref=routed_state
+            )
+
             async for chunk_obj in stream_generate_content_loop(client, model_name, contents, config, manager.adapters_map):
                 chunk_dict = chunk_obj.model_dump(exclude_none=True, by_alias=True)
+                if routed_state.get("model") and not chunk_dict.get("modelVersion"):
+                    chunk_dict["modelVersion"] = routed_state["model"]
                 convert_bytes_to_b64(chunk_dict)
                 yield f"data: {json.dumps(chunk_dict, ensure_ascii=False)}\n\n"
         except Exception as e:
@@ -178,17 +208,181 @@ async def handle_stream_generate_content(model_name: str, request: Request):
             error_json = {"error": {"code": 500, "message": str(e), "status": "INTERNAL"}}
             yield f"data: {json.dumps(error_json, ensure_ascii=False)}\n\n"
         finally:
+            if client is not None and hasattr(client.aio, "aclose"):
+                try:
+                    await client.aio.aclose()
+                except Exception:
+                    pass
             await manager.close()
 
     return StreamingResponse(with_heartbeat(event_generator(), interval=10.0), media_type="text/event-stream")
 
 _shared_proxy_client: httpx.AsyncClient | None = None
 
+_OPENAI_HOP_AND_RELAY_HEADERS = {
+    "host",
+    "content-length",
+    "content-encoding",
+    "accept-encoding",
+    "connection",
+    "authorization",
+    "x-api-key",
+    "x-goog-api-key",
+    "x-base-url",
+    "x-target-base-url",
+    "x-base-api-key",
+    "x-target-api-key",
+    "x-mcp-servers",
+    "x-mcp-excluded-tools",
+    "x-mcp-api-key",
+    "x-relay-api-key",
+}
+
+
 def get_proxy_client() -> httpx.AsyncClient:
     global _shared_proxy_client
     if _shared_proxy_client is None:
-        _shared_proxy_client = httpx.AsyncClient()
+        _shared_proxy_client = httpx.AsyncClient(
+            timeout=httpx.Timeout(connect=20.0, read=480.0, write=180.0, pool=30.0)
+        )
     return _shared_proxy_client
+
+
+def _get_openai_base_url(request: Request) -> str:
+    raw_base = request.headers.get("x-base-url")
+    if raw_base and raw_base.strip():
+        val = raw_base.strip()
+        if val.startswith(("http://", "https://")):
+            return val.rstrip("/")
+        try:
+            decoded = base64.b64decode(val).decode("utf-8").strip()
+        except Exception as e:
+            raise HTTPException(status_code=400, detail=f"Failed to decode x-base-url header: {str(e)}")
+        if not decoded:
+            raise HTTPException(status_code=400, detail="The decoded x-base-url cannot be empty")
+        return decoded.rstrip("/")
+
+    target_base = request.headers.get("x-target-base-url")
+    if target_base and target_base.strip():
+        return target_base.strip().rstrip("/")
+
+    raise HTTPException(status_code=400, detail="Missing x-base-url header")
+
+
+def _build_openai_target_url(base_url: str, full_path: str) -> str:
+    clean_base = base_url.rstrip("/")
+    clean_path = full_path.lstrip("/")
+    parsed = urlparse(clean_base)
+    base_path = parsed.path.rstrip("/")
+
+    if base_path.endswith("/chat/completions"):
+        return clean_base
+    if base_path:
+        return f"{clean_base}/chat/completions"
+    if clean_path == "chat/completions":
+        return f"{clean_base}/v1/chat/completions"
+    return f"{clean_base}/{clean_path}"
+
+
+def _extract_openai_api_key(request: Request) -> str:
+    for hdr in ("x-target-api-key", "x-base-api-key"):
+        val = request.headers.get(hdr)
+        if val and val.strip():
+            return val.strip()
+    auth_hdr = request.headers.get("authorization") or ""
+    if auth_hdr.lower().startswith("bearer "):
+        token = auth_hdr[7:].strip()
+        if token:
+            return token
+    for hdr in ("x-goog-api-key", "x-api-key"):
+        val = request.headers.get(hdr)
+        if val and val.strip():
+            return val.strip()
+    return ""
+
+
+def _build_openai_upstream_headers(request: Request, api_key: str) -> dict[str, str]:
+    headers: dict[str, str] = {}
+    for k, v in request.headers.items():
+        if k.lower() not in _OPENAI_HOP_AND_RELAY_HEADERS:
+            headers[k] = v
+    headers["Content-Type"] = "application/json"
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    return headers
+
+
+async def handle_openai_chat_completions(request: Request, full_path: str):
+    base_url = _get_openai_base_url(request)
+    target_url = _build_openai_target_url(base_url, full_path)
+    api_key = _extract_openai_api_key(request)
+    upstream_headers = _build_openai_upstream_headers(request, api_key)
+
+    mcp_header = request.headers.get("x-mcp-servers")
+    excluded_header = request.headers.get("x-mcp-excluded-tools")
+    payload = await request.json()
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="Request body must be a JSON object")
+
+    is_stream = bool(payload.get("stream"))
+    http_client = get_proxy_client()
+
+    if is_stream:
+        async def event_generator():
+            manager, parsed_config = MCPConnectionManager.from_http_headers(mcp_header, excluded_header)
+            try:
+                await manager.connect_all_from_config(parsed_config, ignore_connection_errors=True)
+                enriched_payload = inject_openai_tools(payload, manager.get_openai_tools())
+                async for chunk_dict in stream_openai_chat_completions_loop(
+                    http_client=http_client,
+                    target_url=target_url,
+                    headers=upstream_headers,
+                    payload=enriched_payload,
+                    adapters_map=manager.adapters_map,
+                ):
+                    yield f"data: {json.dumps(chunk_dict, ensure_ascii=False)}\n\n"
+                yield "data: [DONE]\n\n"
+            except OpenAIUpstreamError as e:
+                logger.error(f"Upstream OpenAI error: {e}", exc_info=True)
+                err_payload = e.body if isinstance(e.body, dict) and "error" in e.body else {
+                    "error": {"message": str(e), "type": "upstream_error", "code": e.status_code}
+                }
+                yield f"data: {json.dumps(err_payload, ensure_ascii=False)}\n\n"
+                yield "data: [DONE]\n\n"
+            except Exception as e:
+                logger.error(f"Error during OpenAI streaming generation: {e}", exc_info=True)
+                err_payload = {"error": {"message": str(e), "type": "server_error", "code": 500}}
+                yield f"data: {json.dumps(err_payload, ensure_ascii=False)}\n\n"
+                yield "data: [DONE]\n\n"
+            finally:
+                await manager.close()
+
+        return StreamingResponse(with_heartbeat(event_generator(), interval=10.0), media_type="text/event-stream")
+
+    manager, parsed_config = MCPConnectionManager.from_http_headers(mcp_header, excluded_header)
+    try:
+        await manager.connect_all_from_config(parsed_config, ignore_connection_errors=True)
+        enriched_payload = inject_openai_tools(payload, manager.get_openai_tools())
+        status_code, resp_data, resp_headers = await openai_chat_completions_loop(
+            http_client=http_client,
+            target_url=target_url,
+            headers=upstream_headers,
+            payload=enriched_payload,
+            adapters_map=manager.adapters_map,
+        )
+        safe_headers = {
+            k: v for k, v in resp_headers.items()
+            if k.lower() in ("x-routed-model", "x-routed-proxy", "retry-after")
+        }
+        return JSONResponse(status_code=status_code, content=resp_data, headers=safe_headers)
+    except Exception as e:
+        logger.error(f"Error during OpenAI generation: {e}", exc_info=True)
+        return JSONResponse(
+            status_code=500,
+            content={"error": {"message": str(e), "type": "server_error", "code": 500}},
+        )
+    finally:
+        await manager.close()
 
 @router.on_event("shutdown")
 async def shutdown_event():
@@ -198,16 +392,22 @@ async def shutdown_event():
         _shared_proxy_client = None
 
 async def transparent_proxy(request: Request, full_path: str):
-    target_base = _get_base_url(request)
-    target_url = f"{target_base.rstrip('/')}/{full_path}"
-    
+    target_base = _get_base_url(request).rstrip("/")
+    clean_path = full_path.lstrip("/")
+    for prefix in ("/v1beta", "/v1"):
+        if target_base.endswith(prefix) and clean_path.startswith(prefix.lstrip("/") + "/"):
+            clean_path = clean_path[len(prefix.lstrip("/")) + 1:]
+            break
+    target_url = f"{target_base}/{clean_path}" if clean_path else target_base
+
     query_params = request.url.query
     if query_params:
         target_url += f"?{query_params}"
-        
+
     headers = {}
     for k, v in request.headers.items():
-        if k.lower() not in ("host", "content-length"):
+        kl = k.lower()
+        if kl not in ("host", "content-length", "x-base-url", "x-target-base-url", "x-mcp-servers", "x-mcp-excluded-tools", "x-mcp-api-key", "x-relay-api-key"):
             headers[k] = v
             
     body = await request.body()
@@ -254,39 +454,77 @@ async def _run_background_generation(
     model_name: str,
     mcp_header: Optional[str],
     excluded_header: Optional[str],
-    payload: dict
+    payload: dict,
+    protocol: str = "gemini",
 ):
     """Executes the AI model and tool calling in background, writing chunks to the task buffer."""
     manager, parsed_config = MCPConnectionManager.from_http_headers(mcp_header or "", excluded_header or "")
+    client = None
+    routed_state: dict[str, str] = {}
     try:
         await manager.connect_all_from_config(parsed_config, ignore_connection_errors=True)
-        client, contents, config = _initialize_client_and_config(api_key, base_url, payload, manager.mcp_declarations)
+        if protocol == "openai":
+            target_url = _build_openai_target_url(base_url, "v1/chat/completions")
+            upstream_headers = {"Content-Type": "application/json"}
+            if api_key:
+                upstream_headers["Authorization"] = f"Bearer {api_key}"
+            openai_payload = dict(payload)
+            if model_name and not openai_payload.get("model"):
+                openai_payload["model"] = model_name
+            enriched_payload = inject_openai_tools(openai_payload, manager.get_openai_tools())
+            async for chunk_dict in stream_openai_chat_completions_loop(
+                http_client=get_proxy_client(),
+                target_url=target_url,
+                headers=upstream_headers,
+                payload=enriched_payload,
+                adapters_map=manager.adapters_map,
+            ):
+                task.add_chunk(chunk_dict)
+        else:
+            client, contents, config = _initialize_client_and_config(
+                api_key, base_url, payload, manager.mcp_declarations, routed_model_ref=routed_state
+            )
 
-        async for chunk_obj in stream_generate_content_loop(client, model_name, contents, config, manager.adapters_map):
-            chunk_dict = chunk_obj.model_dump(exclude_none=True, by_alias=True)
-            convert_bytes_to_b64(chunk_dict)
-            task.add_chunk(chunk_dict)
-        
+            async for chunk_obj in stream_generate_content_loop(client, model_name, contents, config, manager.adapters_map):
+                chunk_dict = chunk_obj.model_dump(exclude_none=True, by_alias=True)
+                if routed_state.get("model") and not chunk_dict.get("modelVersion"):
+                    chunk_dict["modelVersion"] = routed_state["model"]
+                convert_bytes_to_b64(chunk_dict)
+                task.add_chunk(chunk_dict)
+
+        if len(task.chunks) == 0:
+            raise RuntimeError("Upstream model returned an empty response.")
+
         task.complete()
         logger.info(f"✅ [TaskStore] Task '{task.task_id}' finished successfully ({len(task.chunks)} chunks cached)")
     except Exception as e:
         logger.error(f"❌ [TaskStore] Task '{task.task_id}' failed: {e}", exc_info=True)
         err_msg = str(e)
-        synthetic_error_chunk = {
-            "candidates": [
-                {
-                    "index": 0,
-                    "finishReason": "STOP",
-                    "content": {
-                        "role": "model",
-                        "parts": [{"text": f"\n\n⚠️ **Error:** {err_msg}"}]
+        if protocol == "openai":
+            synthetic_error_chunk = {
+                "error": {"message": err_msg, "type": "server_error", "code": 500}
+            }
+        else:
+            synthetic_error_chunk = {
+                "candidates": [
+                    {
+                        "index": 0,
+                        "finishReason": "STOP",
+                        "content": {
+                            "role": "model",
+                            "parts": [{"text": f"\n\n⚠️ **Error:** {err_msg}"}]
+                        }
                     }
-                }
-            ]
-        }
+                ]
+            }
         task.add_chunk(synthetic_error_chunk)
         task.fail(err_msg)
     finally:
+        if client is not None and hasattr(client.aio, "aclose"):
+            try:
+                await client.aio.aclose()
+            except Exception:
+                pass
         await manager.close()
 
 
@@ -322,8 +560,9 @@ async def websocket_generate(websocket: WebSocket):
             mcp_header = init_data.get("mcp_servers")
             excluded_header = init_data.get("mcp_excluded_tools")
             payload = init_data.get("payload", {})
+            protocol = init_data.get("protocol") or init_data.get("provider_type") or "gemini"
 
-            if not api_key:
+            if not api_key and protocol != "openai":
                 await websocket.send_json({"type": "error", "message": "Missing 'api_key'"})
                 await websocket.close(code=1008)
                 return
@@ -332,12 +571,13 @@ async def websocket_generate(websocket: WebSocket):
             asyncio.create_task(
                 _run_background_generation(
                     task=task,
-                    api_key=api_key,
+                    api_key=api_key or "",
                     base_url=base_url,
                     model_name=model_name,
                     mcp_header=mcp_header,
                     excluded_header=excluded_header,
-                    payload=payload
+                    payload=payload,
+                    protocol=protocol,
                 )
             )
 
@@ -350,12 +590,16 @@ async def websocket_generate(websocket: WebSocket):
                 # Send all newly available chunks
                 while last_sent_index < len(task.chunks):
                     chunk = task.chunks[last_sent_index]
-                    await websocket.send_json({
+                    ws_event = {
                         "type": "chunk",
                         "task_id": task_id,
                         "index": last_sent_index,
-                        "data": chunk
-                    })
+                        "data": chunk,
+                    }
+                    chunk_model = chunk.get("modelVersion") or chunk.get("model") if isinstance(chunk, dict) else None
+                    if chunk_model:
+                        ws_event["model"] = chunk_model
+                    await websocket.send_json(ws_event)
                     last_sent_index += 1
 
                 if task.is_completed and last_sent_index >= len(task.chunks):
@@ -415,9 +659,12 @@ async def proxy_gateway(request: Request, full_path: str):
         if full_path.endswith(":generateContent"):
             model_name = full_path.split("/")[-1].split(":")[0]
             return await handle_generate_content(model_name, request)
-            
+
         elif full_path.endswith(":streamGenerateContent"):
             model_name = full_path.split("/")[-1].split(":")[0]
             return await handle_stream_generate_content(model_name, request)
-            
+
+        elif full_path == "chat/completions" or full_path.endswith("/chat/completions"):
+            return await handle_openai_chat_completions(request, full_path)
+
     return await transparent_proxy(request, full_path)
