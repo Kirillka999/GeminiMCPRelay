@@ -595,24 +595,48 @@ async def websocket_generate(websocket: WebSocket):
 
         # 2. Concurrently stream chunks to client while listening for ACK / ping messages
         last_sent_index = int(init_data.get("resume_from_index", 0))
+        support_batch = bool(init_data.get("support_batch", False))
+        BATCH_SIZE = 500
 
         async def send_stream():
             nonlocal last_sent_index
             while True:
-                # Send all newly available chunks
+                # Send all newly available chunks (batching backlog when supported by client)
                 while last_sent_index < len(task.chunks):
-                    chunk = task.chunks[last_sent_index]
-                    ws_event = {
-                        "type": "chunk",
-                        "task_id": task_id,
-                        "index": last_sent_index,
-                        "data": chunk,
-                    }
-                    chunk_model = chunk.get("modelVersion") or chunk.get("model") if isinstance(chunk, dict) else None
-                    if chunk_model:
-                        ws_event["model"] = chunk_model
-                    await websocket.send_json(ws_event)
-                    last_sent_index += 1
+                    remaining = len(task.chunks) - last_sent_index
+                    if support_batch and remaining > 1:
+                        end_index = min(len(task.chunks), last_sent_index + BATCH_SIZE)
+                        batch_items = []
+                        for idx in range(last_sent_index, end_index):
+                            chunk = task.chunks[idx]
+                            entry = {
+                                "index": idx,
+                                "data": chunk,
+                            }
+                            chunk_model = chunk.get("modelVersion") or chunk.get("model") if isinstance(chunk, dict) else None
+                            if chunk_model:
+                                entry["model"] = chunk_model
+                            batch_items.append(entry)
+                        await websocket.send_json({
+                            "type": "batch",
+                            "task_id": task_id,
+                            "chunks": batch_items,
+                            "has_more": end_index < len(task.chunks),
+                        })
+                        last_sent_index = end_index
+                    else:
+                        chunk = task.chunks[last_sent_index]
+                        ws_event = {
+                            "type": "chunk",
+                            "task_id": task_id,
+                            "index": last_sent_index,
+                            "data": chunk,
+                        }
+                        chunk_model = chunk.get("modelVersion") or chunk.get("model") if isinstance(chunk, dict) else None
+                        if chunk_model:
+                            ws_event["model"] = chunk_model
+                        await websocket.send_json(ws_event)
+                        last_sent_index += 1
 
                 if task.is_completed and last_sent_index >= len(task.chunks):
                     await websocket.send_json({
