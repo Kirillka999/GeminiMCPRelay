@@ -16,6 +16,8 @@ class BufferedTask:
         self.chunks: List[dict] = []
         # Flag indicating if execution has finished
         self.is_completed: bool = False
+        # Flag indicating if a background worker has already been launched for this task
+        self.is_started: bool = False
         self.error: Optional[str] = None
         
         # Async event to notify waiting WebSocket subscribers of new chunks

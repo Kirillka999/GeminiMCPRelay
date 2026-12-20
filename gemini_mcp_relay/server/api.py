@@ -550,9 +550,20 @@ async def websocket_generate(websocket: WebSocket):
             await websocket.close(code=1008)
             return
 
-        task = await task_store.get_or_create(task_id)
+        if action == "resume":
+            task = await task_store.get(task_id)
+            if task is None:
+                await websocket.send_json({
+                    "type": "error",
+                    "code": "task_not_found",
+                    "message": f"Task '{task_id}' not found on relay (it may have expired or the relay restarted).",
+                })
+                await websocket.close(code=1008)
+                return
+        else:
+            task = await task_store.get_or_create(task_id)
 
-        if action == "start" and len(task.chunks) == 0 and not task.is_completed:
+        if action == "start" and not task.is_started and len(task.chunks) == 0 and not task.is_completed:
             # New task: extract parameters and launch background worker
             api_key = init_data.get("api_key")
             base_url = init_data.get("base_url") or "https://universal-gateway.ainetwork.qzz.io"
@@ -567,6 +578,7 @@ async def websocket_generate(websocket: WebSocket):
                 await websocket.close(code=1008)
                 return
 
+            task.is_started = True
             # Start detached background execution
             asyncio.create_task(
                 _run_background_generation(

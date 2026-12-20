@@ -128,7 +128,7 @@ async def openai_chat_completions_loop(
     payload: dict,
     adapters_map: dict,
     interceptor=None,
-    max_turns: int = 30,
+    max_turns: int | None = None,
 ) -> tuple[int, dict, dict]:
     """
     Executes the non-streaming OpenAI Chat Completions tool-calling loop.
@@ -138,7 +138,9 @@ async def openai_chat_completions_loop(
     working_payload["stream"] = False
     messages = list(working_payload.get("messages") or [])
 
-    for _turn in range(max_turns):
+    turn = 0
+    while max_turns is None or turn < max_turns:
+        turn += 1
         working_payload["messages"] = messages
         resp = await http_client.post(target_url, headers=headers, json=working_payload)
         raw_bytes = await resp.aread()
@@ -202,7 +204,7 @@ async def stream_openai_chat_completions_loop(
     payload: dict,
     adapters_map: dict,
     interceptor=None,
-    max_turns: int = 30,
+    max_turns: int | None = None,
 ) -> AsyncIterator[dict]:
     """
     Executes the streaming OpenAI Chat Completions tool-calling loop.
@@ -214,7 +216,9 @@ async def stream_openai_chat_completions_loop(
     fallback_stream_id = f"chatcmpl-{uuid.uuid4().hex[:12]}"
     last_model = str(working_payload.get("model") or "")
 
-    for _turn in range(max_turns):
+    turn = 0
+    while max_turns is None or turn < max_turns:
+        turn += 1
         working_payload["messages"] = messages
 
         turn_text = ""

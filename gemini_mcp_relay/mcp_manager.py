@@ -38,9 +38,11 @@ class MCPServerAdapter:
         response_key can be 'result' or 'error'.
         """
         gemini_name = call.name
+        timeout_secs = 660.0
         try:
             if gemini_name == self.list_resources_tool_name:
-                res = await asyncio.wait_for(self.session.list_resources(), timeout=30.0)
+                timeout_secs = 30.0
+                res = await asyncio.wait_for(self.session.list_resources(), timeout=timeout_secs)
                 all_resources = []
                 for r in res.resources:
                     all_resources.append({
@@ -55,7 +57,8 @@ class MCPServerAdapter:
                 uri = call.args.get("uri")
                 if not uri:
                     raise ValueError("Missing 'uri' argument")
-                res = await asyncio.wait_for(self.session.read_resource(uri), timeout=120.0)
+                timeout_secs = 120.0
+                res = await asyncio.wait_for(self.session.read_resource(uri), timeout=timeout_secs)
                 texts = []
                 for content in res.contents:
                     if hasattr(content, "text") and content.text:
@@ -64,17 +67,22 @@ class MCPServerAdapter:
                         texts.append(f"[Binary Blob: {getattr(content, 'mime_type', 'unknown')}]")
                 final_val = "\n".join(texts)
                 return "result", {"result": final_val}
-                
+
             else:
                 mcp_name = self.tool_mappings.get(gemini_name, gemini_name)
-                result = await asyncio.wait_for(self.session.call_tool(mcp_name, call.args), timeout=300.0)
+                result = await asyncio.wait_for(self.session.call_tool(mcp_name, call.args), timeout=timeout_secs)
                 final_val = self._extract_result_content(result)
                 response_key = "error" if getattr(result, "isError", False) else "result"
                 return response_key, {response_key: final_val}
-            
+
+        except asyncio.TimeoutError:
+            err_msg = f"Tool '{gemini_name}' on {self.name} timed out after {timeout_secs:.0f}s."
+            logger.error(err_msg)
+            return "error", {"error": err_msg}
         except Exception as e:
-            logger.error(f"Error calling tool {gemini_name} on {self.name}: {e}", exc_info=True)
-            return "error", {"error": str(e)}
+            err_msg = str(e).strip() or type(e).__name__
+            logger.error(f"Error calling tool {gemini_name} on {self.name}: {err_msg}", exc_info=True)
+            return "error", {"error": err_msg}
 
     async def process_function_calls_as_parts(self, calls: list) -> list:
         parts = []
