@@ -32,16 +32,16 @@ class MCPServerAdapter:
         self.list_resources_tool_name = list_name
         self.read_resource_tool_name = read_name
 
-    async def call_tool_raw(self, call: types.FunctionCall) -> tuple[str, dict]:
+    async def call_tool_raw(self, call: types.FunctionCall, timeout: Optional[float] = None) -> tuple[str, dict]:
         """
         Executes a single tool call and returns a tuple (response_key, response_dict).
         response_key can be 'result' or 'error'.
         """
         gemini_name = call.name
-        timeout_secs = 660.0
+        timeout_secs = timeout if timeout is not None else 660.0
         try:
             if gemini_name == self.list_resources_tool_name:
-                timeout_secs = 30.0
+                timeout_secs = timeout if timeout is not None else 30.0
                 res = await asyncio.wait_for(self.session.list_resources(), timeout=timeout_secs)
                 all_resources = []
                 for r in res.resources:
@@ -57,7 +57,7 @@ class MCPServerAdapter:
                 uri = call.args.get("uri")
                 if not uri:
                     raise ValueError("Missing 'uri' argument")
-                timeout_secs = 120.0
+                timeout_secs = timeout if timeout is not None else 120.0
                 res = await asyncio.wait_for(self.session.read_resource(uri), timeout=timeout_secs)
                 texts = []
                 for content in res.contents:
@@ -429,6 +429,27 @@ class MCPConnectionManager:
             "description": description,
             "parameters": schema
         })
+
+    async def call_tool_on_server(
+        self,
+        server_name: str,
+        tool_name: str,
+        arguments: Optional[dict] = None,
+        timeout: Optional[float] = None,
+    ) -> dict:
+        """Calls a single tool directly on a connected MCP server, bypassing any LLM loop."""
+        state = self.servers.get(server_name)
+        if state is None:
+            raise HTTPException(status_code=404, detail=f"MCP server '{server_name}' is not connected.")
+
+        call = types.FunctionCall(name=tool_name, args=arguments or {})
+        response_key, response_dict = await state.adapter.call_tool_raw(call, timeout=timeout)
+        return {
+            "server": server_name,
+            "tool": tool_name,
+            "isError": response_key == "error",
+            **response_dict,
+        }
 
     async def close(self):
         for state in self.servers.values():

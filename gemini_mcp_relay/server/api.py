@@ -61,6 +61,117 @@ async def list_mcp_tools(request: Request):
         logger.error(f"Error fetching MCP tools: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail=str(e))
 
+def _resolve_mcp_call_target(body: dict, mcp_header: Optional[str]) -> tuple[str, dict]:
+    """Resolves (server_name, server_config) for POST /v1/mcp/call from body or X-MCP-Servers."""
+    server_field = body.get("server")
+    server_name_field = body.get("server_name") or body.get("serverName")
+
+    if isinstance(server_field, dict):
+        name = (
+            server_field.get("id")
+            or server_field.get("name")
+            or (server_name_field if isinstance(server_name_field, str) else None)
+            or "default"
+        )
+        if not (server_field.get("url") or server_field.get("httpUrl") or server_field.get("command") or server_field.get("transport")):
+            raise HTTPException(status_code=400, detail="'server' must include 'url' or 'httpUrl'.")
+        return str(name), server_field
+
+    if not mcp_header:
+        raise HTTPException(
+            status_code=400,
+            detail="Missing server configuration: provide 'server' object in JSON body or 'x-mcp-servers' header.",
+        )
+
+    _, parsed_config = MCPConnectionManager.from_http_headers(mcp_header)
+    servers_map: dict[str, dict] = {}
+    if isinstance(parsed_config, list):
+        for item in parsed_config:
+            if isinstance(item, dict):
+                name = str(item.get("id") or item.get("name") or "unnamed")
+                servers_map[name] = item
+    elif isinstance(parsed_config, dict):
+        for name, cfg in parsed_config.items():
+            if isinstance(cfg, dict):
+                servers_map[str(name)] = cfg
+
+    if not servers_map:
+        raise HTTPException(status_code=400, detail="'x-mcp-servers' does not contain any valid server definitions.")
+
+    requested_name = server_field if isinstance(server_field, str) else server_name_field
+    if requested_name:
+        if requested_name not in servers_map:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Server '{requested_name}' not found in 'x-mcp-servers'. Available: {list(servers_map.keys())}",
+            )
+        return requested_name, servers_map[requested_name]
+
+    if len(servers_map) == 1:
+        only_name = next(iter(servers_map))
+        return only_name, servers_map[only_name]
+
+    raise HTTPException(
+        status_code=400,
+        detail=f"Multiple servers in 'x-mcp-servers'; specify 'server_name'. Available: {list(servers_map.keys())}",
+    )
+
+
+@router.post("/v1/mcp/call")
+async def call_mcp_tool(request: Request):
+    """
+    Connects to a single MCP server, invokes the requested tool, and returns
+    the raw result immediately without running any LLM agentic loop.
+    """
+    try:
+        body = await request.json()
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"Invalid JSON body: {str(e)}")
+
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="Request body must be a JSON object.")
+
+    tool_name = body.get("tool") or body.get("name")
+    if not isinstance(tool_name, str) or not tool_name.strip():
+        raise HTTPException(status_code=400, detail="Missing or empty 'tool' field.")
+    tool_name = tool_name.strip()
+
+    arguments = body.get("arguments")
+    if arguments is None:
+        arguments = {}
+    elif not isinstance(arguments, dict):
+        raise HTTPException(status_code=400, detail="'arguments' must be a JSON object.")
+
+    timeout_raw = body.get("timeout")
+    timeout: Optional[float] = None
+    if timeout_raw is not None:
+        try:
+            timeout = float(timeout_raw)
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail="'timeout' must be a number (seconds).")
+        if timeout <= 0 or timeout > 660:
+            raise HTTPException(status_code=400, detail="'timeout' must be between 0 and 660 seconds.")
+
+    server_name, server_config = _resolve_mcp_call_target(body, request.headers.get("x-mcp-servers"))
+
+    manager = MCPConnectionManager()
+    try:
+        await manager.add_server(server_name, server_config, skip_rebuild=False, raise_on_error=True)
+        if server_name not in manager.servers:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Could not create transport for server '{server_name}'. Check 'url'/'type'.",
+            )
+        return await manager.call_tool_on_server(server_name, tool_name, arguments, timeout=timeout)
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Error calling MCP tool '{tool_name}' on '{server_name}': {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        await manager.close()
+
+
 def _initialize_client_and_config(
     api_key: str,
     base_url: str,
