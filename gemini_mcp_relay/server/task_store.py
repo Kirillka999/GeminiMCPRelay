@@ -22,9 +22,20 @@ class BufferedTask:
         
         # Async event to notify waiting WebSocket subscribers of new chunks
         self.update_event: asyncio.Event = asyncio.Event()
+        # Cooperative graceful-stop signal (finish in-flight tool calls, skip next LLM turn)
+        self.stop_event: asyncio.Event = asyncio.Event()
+        self.steered: bool = False
         # Acknowledgements from client: set of chunk indices or "done"
         self.acked_indices: set[int] = set()
         self.is_acked_by_client: bool = False
+
+    def request_stop(self, steered: bool = True):
+        """Request a graceful stop at the next logical boundary."""
+        if steered:
+            self.steered = True
+        self.stop_event.set()
+        self.update_event.set()
+        self.update_event = asyncio.Event()
 
     def add_chunk(self, chunk_data: dict):
         self.chunks.append(chunk_data)

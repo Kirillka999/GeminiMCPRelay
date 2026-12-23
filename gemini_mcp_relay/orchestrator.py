@@ -216,24 +216,68 @@ async def generate_content_loop(
         accumulated_parts.extend(response_parts)
 
 
+async def _anext_or_stop(aiter, stop_event: asyncio.Event | None):
+    """
+    Await the next item from an async iterator, returning (True, item), (False, None)
+    if exhausted, or (False, None) if stop_event fires before the next item arrives.
+    """
+    if stop_event is None:
+        try:
+            return True, await aiter.__anext__()
+        except StopAsyncIteration:
+            return False, None
+
+    if stop_event.is_set():
+        return False, None
+
+    next_task = asyncio.create_task(aiter.__anext__())
+    stop_task = asyncio.create_task(stop_event.wait())
+    try:
+        done, pending = await asyncio.wait(
+            {next_task, stop_task},
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        for task in pending:
+            task.cancel()
+            try:
+                await task
+            except (asyncio.CancelledError, StopAsyncIteration):
+                pass
+        if stop_task in done and next_task not in done:
+            return False, None
+        try:
+            return True, next_task.result()
+        except StopAsyncIteration:
+            return False, None
+    except BaseException:
+        for task in (next_task, stop_task):
+            if not task.done():
+                task.cancel()
+        raise
+
+
 async def stream_generate_content_loop(
-    client, 
-    model_name: str, 
-    contents, 
-    config: types.GenerateContentConfig, 
+    client,
+    model_name: str,
+    contents,
+    config: types.GenerateContentConfig,
     adapters_map: dict,
     fix_gemini_empty_response: bool = True,
-    interceptor = None
+    interceptor = None,
+    stop_event: asyncio.Event | None = None,
 ):
     """
     Executes the streaming function calling loop.
     Yields GenerateContentResponse objects, while managing tool execution behind the scenes.
+    When `stop_event` is set, stops reading text immediately (or waits for already-started
+    tool calls in the current turn to complete and yield their results), then exits before
+    making another model call.
     """
     if not isinstance(contents, list):
         current_contents = [contents]
     else:
         current_contents = list(contents)
-    
+
     local_tools = {}
     if config and getattr(config, "tools", None):
         for tool in config.tools:
@@ -242,27 +286,49 @@ async def stream_generate_content_loop(
 
     retry_count = 0
     max_retries = 5
-    
+
     while True:
+        if stop_event and stop_event.is_set():
+            return
+
         try:
             response_stream = await client.aio.models.generate_content_stream(
                 model=model_name,
                 contents=current_contents,
                 config=config
             )
-            
+
             function_calls_to_process = []
             model_parts_this_turn = []
             chunks_this_turn = []
-            
-            async for chunk in response_stream:
-                chunks_this_turn.append(chunk)
-                if chunk.candidates and chunk.candidates[0].content and chunk.candidates[0].content.parts:
-                    model_parts_this_turn.extend(chunk.candidates[0].content.parts)
-                
-                if chunk.function_calls:
-                    function_calls_to_process.extend(chunk.function_calls)
+            stream_iter = response_stream.__aiter__()
+            try:
+                while True:
+                    # Once a function call has started arriving in this turn, keep reading
+                    # the rest of the turn so its arguments aren't truncated mid-stream.
+                    effective_stop = None if function_calls_to_process else stop_event
+                    has_item, chunk = await _anext_or_stop(stream_iter, effective_stop)
+                    if not has_item:
+                        break
+                    chunks_this_turn.append(chunk)
+                    if chunk.candidates and chunk.candidates[0].content and chunk.candidates[0].content.parts:
+                        model_parts_this_turn.extend(chunk.candidates[0].content.parts)
+
+                    if chunk.function_calls:
+                        function_calls_to_process.extend(chunk.function_calls)
+
+                    if stop_event and stop_event.is_set() and not function_calls_to_process:
+                        break
+            finally:
+                if hasattr(response_stream, "aclose"):
+                    try:
+                        await response_stream.aclose()
+                    except Exception:
+                        pass
         except Exception as e:
+            if stop_event and stop_event.is_set():
+                logger.info(f"Gemini stream stopped gracefully on steer request: {e}")
+                return
             logger.error(f"Error calling Gemini generate_content_stream: {e}", exc_info=True)
             error_chunk = types.GenerateContentResponse(
                 candidates=[
@@ -284,6 +350,8 @@ async def stream_generate_content_loop(
         has_meaningful_output = bool(function_calls_to_process) or any(
             _is_part_meaningful(p) for p in model_parts_this_turn
         )
+        if not has_meaningful_output and stop_event and stop_event.is_set():
+            return
         if fix_gemini_empty_response and not has_meaningful_output:
             if retry_count < max_retries:
                 retry_count += 1
@@ -322,9 +390,9 @@ async def stream_generate_content_loop(
 
         if not function_calls_to_process:
             break
-            
+
         current_contents.append(types.Content(role="model", parts=model_parts_this_turn))
-        
+
         # Execute tools in parallel and stream results immediately as each one completes (asyncio.as_completed)
         response_parts = []
         if function_calls_to_process:
@@ -347,5 +415,8 @@ async def stream_generate_content_loop(
                         )
                     ]
                 )
-        
+
+        if stop_event and stop_event.is_set():
+            break
+
         current_contents.append(types.Content(role="user", parts=response_parts))

@@ -478,6 +478,7 @@ async def _run_background_generation(
                 headers=upstream_headers,
                 payload=enriched_payload,
                 adapters_map=manager.adapters_map,
+                stop_event=task.stop_event,
             ):
                 task.add_chunk(chunk_dict)
         else:
@@ -485,19 +486,28 @@ async def _run_background_generation(
                 api_key, base_url, payload, manager.mcp_declarations, routed_model_ref=routed_state
             )
 
-            async for chunk_obj in stream_generate_content_loop(client, model_name, contents, config, manager.adapters_map):
+            async for chunk_obj in stream_generate_content_loop(
+                client, model_name, contents, config, manager.adapters_map, stop_event=task.stop_event
+            ):
                 chunk_dict = chunk_obj.model_dump(exclude_none=True, by_alias=True)
                 if routed_state.get("model") and not chunk_dict.get("modelVersion"):
                     chunk_dict["modelVersion"] = routed_state["model"]
                 convert_bytes_to_b64(chunk_dict)
                 task.add_chunk(chunk_dict)
 
-        if len(task.chunks) == 0:
+        if len(task.chunks) == 0 and not task.steered:
             raise RuntimeError("Upstream model returned an empty response.")
 
         task.complete()
-        logger.info(f"✅ [TaskStore] Task '{task.task_id}' finished successfully ({len(task.chunks)} chunks cached)")
+        if task.steered:
+            logger.info(f"🛑 [TaskStore] Task '{task.task_id}' stopped gracefully at boundary ({len(task.chunks)} chunks cached)")
+        else:
+            logger.info(f"✅ [TaskStore] Task '{task.task_id}' finished successfully ({len(task.chunks)} chunks cached)")
     except Exception as e:
+        if task.steered:
+            logger.info(f"🛑 [TaskStore] Task '{task.task_id}' ended during steer: {e}")
+            task.complete()
+            return
         logger.error(f"❌ [TaskStore] Task '{task.task_id}' failed: {e}", exc_info=True)
         err_msg = str(e)
         if protocol == "openai":
@@ -639,12 +649,15 @@ async def websocket_generate(websocket: WebSocket):
                         last_sent_index += 1
 
                 if task.is_completed and last_sent_index >= len(task.chunks):
-                    await websocket.send_json({
+                    done_payload = {
                         "type": "done",
                         "task_id": task_id,
                         "total_chunks": len(task.chunks),
                         "error": task.error
-                    })
+                    }
+                    if task.steered:
+                        done_payload["stopped_reason"] = "steered"
+                    await websocket.send_json(done_payload)
                     # Keep sender alive waiting for final ack
                     while not task.is_acked_by_client:
                         await asyncio.sleep(0.1)
@@ -670,6 +683,11 @@ async def websocket_generate(websocket: WebSocket):
                     if final:
                         logger.info(f"💌 [TaskStore] Final ACK received from client for task '{task_id}'")
                         break
+                elif msg_type in ("steer", "stop_graceful"):
+                    if not task.is_completed:
+                        task.request_stop(steered=True)
+                        logger.info(f"🛑 [TaskStore] Graceful steer requested for task '{task_id}'")
+                        await websocket.send_json({"type": "steering", "task_id": task_id})
                 elif msg_type == "ping":
                     await websocket.send_json({"type": "pong"})
             

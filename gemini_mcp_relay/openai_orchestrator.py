@@ -9,7 +9,7 @@ from typing import Any, AsyncIterator
 import httpx
 from google.genai import types
 
-from gemini_mcp_relay.orchestrator import execute_single_tool
+from gemini_mcp_relay.orchestrator import _anext_or_stop, execute_single_tool
 
 logger = logging.getLogger(__name__)
 
@@ -205,10 +205,13 @@ async def stream_openai_chat_completions_loop(
     adapters_map: dict,
     interceptor=None,
     max_turns: int | None = None,
+    stop_event: asyncio.Event | None = None,
 ) -> AsyncIterator[dict]:
     """
     Executes the streaming OpenAI Chat Completions tool-calling loop.
     Yields OpenAI `chat.completion.chunk` dicts (with `mcp_events` for tool calls/results).
+    When `stop_event` is set, stops streaming text (or waits for in-flight tool calls in the
+    current turn to finish and emit their results), then exits before the next model request.
     """
     working_payload = dict(payload)
     working_payload["stream"] = True
@@ -218,6 +221,9 @@ async def stream_openai_chat_completions_loop(
 
     turn = 0
     while max_turns is None or turn < max_turns:
+        if stop_event and stop_event.is_set():
+            return
+
         turn += 1
         working_payload["messages"] = messages
 
@@ -334,7 +340,15 @@ async def stream_openai_chat_completions_loop(
                     return fwd_chunk
                 return None
 
-            async for raw_chunk in resp.aiter_bytes():
+            bytes_iter = resp.aiter_bytes().__aiter__()
+            stopped_mid_text = False
+            while True:
+                effective_stop = None if turn_tool_calls else stop_event
+                has_item, raw_chunk = await _anext_or_stop(bytes_iter, effective_stop)
+                if not has_item:
+                    if stop_event and stop_event.is_set() and not turn_tool_calls:
+                        stopped_mid_text = True
+                    break
                 buffer += decoder.decode(raw_chunk)
                 while "\n" in buffer:
                     line, buffer = buffer.split("\n", 1)
@@ -343,10 +357,13 @@ async def stream_openai_chat_completions_loop(
                         yield fwd
                     if saw_done:
                         break
-                if saw_done:
+                    if stop_event and stop_event.is_set() and not turn_tool_calls:
+                        stopped_mid_text = True
+                        break
+                if saw_done or stopped_mid_text:
                     break
 
-            if not saw_done:
+            if not saw_done and not stopped_mid_text:
                 buffer += decoder.decode(b"", final=True)
                 if buffer.strip():
                     fwd = _process_sse_line(buffer)
@@ -354,6 +371,17 @@ async def stream_openai_chat_completions_loop(
                         yield fwd
         finally:
             await resp.aclose()
+
+        if stopped_mid_text or (stop_event and stop_event.is_set() and not turn_tool_calls):
+            if not emitted_finish:
+                yield {
+                    "id": turn_stream_id,
+                    "object": "chat.completion.chunk",
+                    "created": turn_created,
+                    "model": last_model,
+                    "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                }
+            return
 
         if not turn_tool_calls:
             if not emitted_finish:
@@ -420,6 +448,16 @@ async def stream_openai_chat_completions_loop(
                     "response": resp_dict,
                 }],
             }
+
+        if stop_event and stop_event.is_set():
+            yield {
+                "id": turn_stream_id,
+                "object": "chat.completion.chunk",
+                "created": turn_created,
+                "model": last_model,
+                "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+            }
+            return
 
         for idx in sorted(tool_results_by_idx.keys()):
             messages.append(tool_results_by_idx[idx])

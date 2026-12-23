@@ -29,14 +29,20 @@ def unsquash_contents(contents: list[types.Content]) -> list[types.Content]:
                 current_role = part_role
                 
             if part_role != current_role:
-                new_contents.append(types.Content(role=current_role, parts=current_parts))
+                if new_contents and new_contents[-1].role == current_role:
+                    new_contents[-1].parts.extend(current_parts)
+                else:
+                    new_contents.append(types.Content(role=current_role, parts=current_parts))
                 current_parts = []
                 current_role = part_role
-                
+
             current_parts.append(part)
-            
+
         if current_parts:
-            new_contents.append(types.Content(role=current_role, parts=current_parts))
+            if new_contents and new_contents[-1].role == current_role:
+                new_contents[-1].parts.extend(current_parts)
+            else:
+                new_contents.append(types.Content(role=current_role, parts=current_parts))
             
     return new_contents
 
