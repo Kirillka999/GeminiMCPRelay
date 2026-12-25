@@ -569,10 +569,13 @@ async def _run_background_generation(
     protocol: str = "gemini",
 ):
     """Executes the AI model and tool calling in background, writing chunks to the task buffer."""
-    manager, parsed_config = MCPConnectionManager.from_http_headers(mcp_header or "", excluded_header or "")
+    manager = None
     client = None
     routed_state: dict[str, str] = {}
     try:
+        # Must stay inside the try: this runs detached, so an exception escaping from here would
+        # leave the task incomplete and the client waiting forever.
+        manager, parsed_config = MCPConnectionManager.from_http_headers(mcp_header or "", excluded_header or "")
         await manager.connect_all_from_config(parsed_config, ignore_connection_errors=True)
         if protocol == "openai":
             target_url = _build_openai_target_url(base_url, "v1/chat/completions")
@@ -646,7 +649,8 @@ async def _run_background_generation(
                 await client.aio.aclose()
             except Exception:
                 pass
-        await manager.close()
+        if manager is not None:
+            await manager.close()
 
 
 @router.websocket("/ws/generate")
