@@ -3,6 +3,7 @@ import json
 import base64
 import logging
 import re
+from urllib.parse import urlparse
 from typing import Optional, Dict, Tuple, List, Any
 from contextlib import AsyncExitStack
 import httpx
@@ -16,6 +17,95 @@ from mcp.client.streamable_http import streamable_http_client
 from gemini_mcp_relay.formatters import normalize_tool_schema, normalize_openai_tool_schema
 
 logger = logging.getLogger(__name__)
+
+_DATA_IMAGE_RE = re.compile(
+    r"^data:(image/[a-zA-Z0-9.+_-]+)(?:;[a-zA-Z0-9.+_-]+=[^;,]+)*(?:;(base64))?,(.*)$",
+    re.IGNORECASE | re.DOTALL,
+)
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
+_SVG_UNSAFE_RE = re.compile(r"<\s*script\b|javascript\s*:|\bon[a-z]+\s*=", re.IGNORECASE)
+_MAX_ICON_SRC_LEN = 262144  # 256 KB safety cap
+
+
+def _sanitize_icon_src(src: Any) -> Optional[str]:
+    """
+    Validate an MCP Icon `src` URI per MCP 2025-11-25 / SEP-973.
+    Allows http://, https://, and safe data:image/ URIs. Rejects unsafe schemes
+    (javascript:, file:, non-image data:) and SVG payloads with active scripts.
+    """
+    if not isinstance(src, str):
+        return None
+    trimmed = src.strip()
+    if not trimmed or len(trimmed) > _MAX_ICON_SRC_LEN or _CONTROL_CHARS_RE.search(trimmed):
+        return None
+
+    lower = trimmed.lower()
+    if lower.startswith(("https://", "http://")):
+        try:
+            parsed = urlparse(trimmed)
+        except Exception:
+            return None
+        if parsed.scheme in ("http", "https") and parsed.netloc and not any(ch.isspace() for ch in trimmed):
+            return trimmed
+        return None
+
+    match = _DATA_IMAGE_RE.match(trimmed)
+    if not match:
+        return None
+
+    mime = match.group(1).lower()
+    is_b64 = bool(match.group(2))
+    payload = match.group(3)
+    if not payload or not payload.strip():
+        return None
+
+    if mime == "image/svg+xml":
+        svg_text = payload
+        if is_b64:
+            try:
+                svg_text = base64.b64decode(payload, validate=False).decode("utf-8", errors="ignore")
+            except Exception:
+                return None
+        if _SVG_UNSAFE_RE.search(svg_text):
+            return None
+
+    return trimmed
+
+
+def _serialize_icons(raw_icons: Any) -> list[dict]:
+    """Convert MCP SDK Icon objects or dicts into sanitized camelCase JSON dicts."""
+    if not raw_icons or not isinstance(raw_icons, (list, tuple)):
+        return []
+
+    serialized: list[dict] = []
+    for icon in raw_icons:
+        if isinstance(icon, dict):
+            raw_src = icon.get("src")
+            raw_mime = icon.get("mimeType") if "mimeType" in icon else icon.get("mime_type")
+            raw_sizes = icon.get("sizes")
+            raw_theme = icon.get("theme")
+        else:
+            raw_src = getattr(icon, "src", None)
+            raw_mime = getattr(icon, "mime_type", None) or getattr(icon, "mimeType", None)
+            raw_sizes = getattr(icon, "sizes", None)
+            raw_theme = getattr(icon, "theme", None)
+
+        safe_src = _sanitize_icon_src(raw_src)
+        if not safe_src:
+            continue
+
+        entry: dict[str, Any] = {"src": safe_src}
+        if isinstance(raw_mime, str) and raw_mime.strip():
+            entry["mimeType"] = raw_mime.strip()
+        if isinstance(raw_sizes, (list, tuple)):
+            clean_sizes = [str(s).strip() for s in raw_sizes if isinstance(s, str) and s.strip()]
+            if clean_sizes:
+                entry["sizes"] = clean_sizes
+        if raw_theme in ("light", "dark"):
+            entry["theme"] = raw_theme
+        serialized.append(entry)
+
+    return serialized
 
 class MCPServerAdapter:
     def __init__(self, name: str, session: ClientSession):
@@ -174,6 +264,8 @@ class ServerState:
         self.cached_tools = []
         self.has_list = False
         self.has_read = False
+        self.server_icons: list[dict] = []
+        self.server_info: dict[str, Any] = {}
 
 class MCPConnectionManager:
     def __init__(self, excluded_tools: list = None):
@@ -244,11 +336,27 @@ class MCPConnectionManager:
                 
                 session = await server_stack.enter_async_context(ClientSession(read_stream, write_stream))
                 await asyncio.wait_for(session.initialize(), timeout=20.0)
+            except asyncio.CancelledError:
+                raise
             except BaseException as e:
                 raise RuntimeError(f"Connection failed: {e}")
 
             adapter = MCPServerAdapter(name, session)
             state = ServerState(server_stack, session, adapter)
+            server_info = getattr(session, "server_info", None)
+            if server_info is None:
+                init_res = getattr(session, "initialize_result", None)
+                server_info = getattr(init_res, "server_info", None)
+            if server_info is not None:
+                state.server_icons = _serialize_icons(getattr(server_info, "icons", None))
+                info_dict: dict[str, Any] = {}
+                for attr, key in (("name", "name"), ("title", "title"), ("version", "version")):
+                    val = getattr(server_info, attr, None)
+                    if isinstance(val, str) and val.strip():
+                        info_dict[key] = val.strip()
+                if state.server_icons:
+                    info_dict["icons"] = list(state.server_icons)
+                state.server_info = info_dict
             self.servers[name] = state
             
             # Fetch tools and capabilities once and cache them
@@ -307,6 +415,20 @@ class MCPConnectionManager:
         """
         return list(self.openai_tools)
 
+    def get_servers_metadata(self) -> dict[str, dict]:
+        """
+        Returns metadata (including sanitized MCP `serverInfo.icons`) keyed by configured server name.
+        """
+        metadata: dict[str, dict] = {}
+        for name, state in self.servers.items():
+            entry = dict(state.server_info) if state.server_info else {}
+            if state.server_icons:
+                entry["icons"] = list(state.server_icons)
+            elif "icons" not in entry:
+                entry["icons"] = []
+            metadata[name] = entry
+        return metadata
+
     def _rebuild_state(self):
         self.adapters_map.clear()
         self.mcp_declarations.clear()
@@ -347,7 +469,8 @@ class MCPConnectionManager:
                     "adapter": state.adapter,
                     "tools": valid_tools,
                     "has_list": has_list,
-                    "has_read": has_read
+                    "has_read": has_read,
+                    "server_icons": state.server_icons,
                 })
             except Exception as e:
                 logger.error(f"Error gathering tools from '{name}': {e}", exc_info=True)
@@ -359,16 +482,18 @@ class MCPConnectionManager:
             server_name = data["name"]
             safe_name = data["safe_name"]
             adapter = data["adapter"]
-            
+            server_icons = data.get("server_icons") or []
+
             for tool in data["tools"]:
                 mapped_name = f"{safe_name}_{tool.name}" if tool_name_counts[tool.name] > 1 else tool.name
-                
+
                 adapter.register_tool(tool.name, mapped_name)
                 self.adapters_map[mapped_name] = adapter
-                
+
                 raw_schema = getattr(tool, "inputSchema", getattr(tool, "input_schema", None))
                 input_schema = normalize_tool_schema(raw_schema)
                 openai_schema = normalize_openai_tool_schema(raw_schema)
+                tool_icons = _serialize_icons(getattr(tool, "icons", None))
 
                 self._append_tool_declarations(
                     mapped_name=mapped_name,
@@ -376,6 +501,8 @@ class MCPConnectionManager:
                     schema=input_schema,
                     server_name=server_name,
                     openai_schema=openai_schema,
+                    icons=tool_icons,
+                    server_icons=server_icons,
                 )
 
             list_name = f"{safe_name}_list_resources" if tool_name_counts.get("list_resources", 0) > 1 else "list_resources"
@@ -390,7 +517,8 @@ class MCPConnectionManager:
                     mapped_name=list_name,
                     description=f"List available resources from the {server_name} server.",
                     schema={"type": "object", "properties": {}},
-                    server_name=server_name
+                    server_name=server_name,
+                    server_icons=server_icons,
                 )
 
             if data.get("has_read"):
@@ -403,10 +531,20 @@ class MCPConnectionManager:
                         "properties": {"uri": {"type": "string", "description": "The URI of the resource to read"}},
                         "required": ["uri"]
                     },
-                    server_name=server_name
+                    server_name=server_name,
+                    server_icons=server_icons,
                 )
 
-    def _append_tool_declarations(self, mapped_name: str, description: str, schema: dict, server_name: str, openai_schema: dict | None = None):
+    def _append_tool_declarations(
+        self,
+        mapped_name: str,
+        description: str,
+        schema: dict,
+        server_name: str,
+        openai_schema: dict | None = None,
+        icons: list[dict] | None = None,
+        server_icons: list[dict] | None = None,
+    ):
         decl = types.FunctionDeclaration(
             name=mapped_name,
             description=description,
@@ -423,12 +561,17 @@ class MCPConnectionManager:
             },
         })
 
-        self.raw_tools.append({
+        raw_entry: dict[str, Any] = {
             "serverName": server_name,
             "name": mapped_name,
             "description": description,
             "parameters": schema
-        })
+        }
+        if icons:
+            raw_entry["icons"] = list(icons)
+        if server_icons:
+            raw_entry["serverIcons"] = list(server_icons)
+        self.raw_tools.append(raw_entry)
 
     async def call_tool_on_server(
         self,

@@ -5,6 +5,21 @@ from typing import Dict, List, Optional, Any
 
 logger = logging.getLogger(__name__)
 
+
+def _cancel_task_safely(task: Optional[asyncio.Task]) -> bool:
+    if task is None or task.done():
+        return False
+    try:
+        running_loop = asyncio.get_running_loop()
+    except RuntimeError:
+        running_loop = None
+    task_loop = task.get_loop()
+    if running_loop is task_loop:
+        task.cancel()
+    else:
+        task_loop.call_soon_threadsafe(task.cancel)
+    return True
+
 class BufferedTask:
     def __init__(self, task_id: str, ttl_seconds: float = 3600.0):
         self.task_id = task_id
@@ -25,6 +40,10 @@ class BufferedTask:
         # Cooperative graceful-stop signal (finish in-flight tool calls, skip next LLM turn)
         self.stop_event: asyncio.Event = asyncio.Event()
         self.steered: bool = False
+        # Hard/explicit cancel state (triggered only on explicit user Stop)
+        self.cancel_event: asyncio.Event = asyncio.Event()
+        self.cancelled: bool = False
+        self.worker_task: Optional[asyncio.Task] = None
         # Acknowledgements from client: set of chunk indices or "done"
         self.acked_indices: set[int] = set()
         self.is_acked_by_client: bool = False
@@ -36,6 +55,19 @@ class BufferedTask:
         self.stop_event.set()
         self.update_event.set()
         self.update_event = asyncio.Event()
+
+    def request_cancel(self) -> bool:
+        """Immediately cancel an active task (used ONLY on explicit user Stop)."""
+        if self.is_completed:
+            return False
+        self.cancelled = True
+        self.cancel_event.set()
+        self.stop_event.set()
+        self.update_event.set()
+        self.update_event = asyncio.Event()
+        if self.worker_task is not None and not self.worker_task.done():
+            _cancel_task_safely(self.worker_task)
+        return True
 
     def add_chunk(self, chunk_data: dict):
         self.chunks.append(chunk_data)
@@ -99,5 +131,67 @@ class TaskStore:
             logger.info(f"🧹 [TaskStore] Expired task '{tid}' evicted from memory")
 
 
-# Global singleton instance
+class ActiveRequestHandle:
+    def __init__(self, request_id: str, task: asyncio.Task):
+        self.request_id = request_id
+        self.task = task
+        self.cancel_event = asyncio.Event()
+        self.created_at = time.time()
+
+
+class ActiveRequestRegistry:
+    """
+    Tracks active HTTP/streaming/WS requests by explicit request_id so that an
+    explicit cancel request aborts the running asyncio.Task immediately, while
+    plain network disconnects never cancel it.
+    """
+    def __init__(self, cancelled_ttl: float = 60.0):
+        self._requests: Dict[str, ActiveRequestHandle] = {}
+        self._recently_cancelled: Dict[str, float] = {}
+        self._cancelled_ttl = cancelled_ttl
+
+    def _prune_cancelled(self):
+        now = time.time()
+        expired = [rid for rid, ts in self._recently_cancelled.items() if now - ts > self._cancelled_ttl]
+        for rid in expired:
+            del self._recently_cancelled[rid]
+
+    def register(self, request_id: Optional[str], task: Optional[asyncio.Task]) -> Optional[ActiveRequestHandle]:
+        if not request_id or task is None:
+            return None
+        self._prune_cancelled()
+        if request_id in self._recently_cancelled:
+            return None
+        handle = ActiveRequestHandle(request_id, task)
+        self._requests[request_id] = handle
+        return handle
+
+    def unregister(self, request_id: Optional[str], task: Optional[asyncio.Task] = None):
+        if not request_id:
+            return
+        existing = self._requests.get(request_id)
+        if existing is not None and (task is None or existing.task is task):
+            del self._requests[request_id]
+
+    def is_cancelled(self, request_id: Optional[str]) -> bool:
+        if not request_id:
+            return False
+        self._prune_cancelled()
+        return request_id in self._recently_cancelled
+
+    def cancel(self, request_id: str) -> str:
+        self._prune_cancelled()
+        self._recently_cancelled[request_id] = time.time()
+        handle = self._requests.get(request_id)
+        if handle is None:
+            return "not_found"
+        handle.cancel_event.set()
+        if not handle.task.done():
+            _cancel_task_safely(handle.task)
+            return "cancelled"
+        return "already_completed"
+
+
+# Global singleton instances
 task_store = TaskStore(default_ttl=3600.0)
+active_requests = ActiveRequestRegistry()

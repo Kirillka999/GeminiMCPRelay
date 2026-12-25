@@ -21,7 +21,7 @@ from gemini_mcp_relay.openai_orchestrator import (
     openai_chat_completions_loop,
     stream_openai_chat_completions_loop,
 )
-from gemini_mcp_relay.server.task_store import task_store, BufferedTask
+from gemini_mcp_relay.server.task_store import task_store, BufferedTask, active_requests
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -42,24 +42,114 @@ def _get_base_url(request: Request) -> str:
 @router.get("/v1/mcp/tools")
 async def list_mcp_tools(request: Request):
     """
-    Returns a list of all available tools from the configured MCP servers.
-    The response format is designed for frontend consumption, providing
-    server names, tool names, descriptions, and their JSON schemas.
+    Returns a list of all available tools from the configured MCP servers,
+    including sanitized MCP icons (SEP-973) and per-server metadata.
     """
     mcp_header = request.headers.get("x-mcp-servers")
     if not mcp_header:
-        return {"tools": []}
-        
+        return {"tools": [], "servers": {}}
+
     try:
         manager, parsed_config = MCPConnectionManager.from_http_headers(mcp_header)
         try:
             await manager.connect_all_from_config(parsed_config, ignore_connection_errors=True)
-            return {"tools": manager.raw_tools}
+            return {"tools": manager.raw_tools, "servers": manager.get_servers_metadata()}
         finally:
             await manager.close()
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Error fetching MCP tools: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail=str(e))
+
+
+async def _cancel_ids(ids: list[str]) -> dict:
+    results: dict[str, str] = {}
+    overall = "not_found"
+    for rid in ids:
+        task = await task_store.get(rid)
+        task_status = "not_found"
+        if task is not None:
+            if task.request_cancel():
+                task_status = "cancelled"
+            elif task.is_completed:
+                task_status = "already_completed"
+
+        reg_status = active_requests.cancel(rid)
+
+        if task_status == "cancelled" or reg_status == "cancelled":
+            status = "cancelled"
+            overall = "cancelled"
+        elif task_status == "already_completed" or reg_status == "already_completed":
+            status = "already_completed"
+            if overall == "not_found":
+                overall = "already_completed"
+        else:
+            status = "not_found"
+        results[rid] = status
+
+    primary_id = ids[0]
+    logger.info(f"🛑 Explicit cancel requested for {ids}: status={overall}")
+    return {
+        "cancelled": overall == "cancelled",
+        "id": primary_id,
+        "status": overall,
+        "results": results,
+    }
+
+
+async def _extract_cancel_ids(request: Request, path_id: Optional[str] = None) -> list[str]:
+    candidates: list[str] = []
+    if path_id and path_id.strip():
+        candidates.append(path_id.strip())
+
+    for qkey in ("request_id", "task_id"):
+        qval = request.query_params.get(qkey)
+        if qval and qval.strip():
+            candidates.append(qval.strip())
+
+    try:
+        raw_body = await request.body()
+        if raw_body and raw_body.strip():
+            body = json.loads(raw_body)
+            if isinstance(body, dict):
+                for bkey in ("request_id", "requestId", "task_id", "taskId"):
+                    val = body.get(bkey)
+                    if isinstance(val, str) and val.strip():
+                        candidates.append(val.strip())
+    except Exception:
+        pass
+
+    hdr_id = request.headers.get("x-request-id")
+    if hdr_id and hdr_id.strip():
+        candidates.append(hdr_id.strip())
+
+    seen: set[str] = set()
+    unique_ids: list[str] = []
+    for cid in candidates:
+        if cid not in seen:
+            seen.add(cid)
+            unique_ids.append(cid)
+    return unique_ids
+
+
+@router.post("/v1/mcp/cancel")
+async def cancel_mcp_request(request: Request):
+    """Explicitly cancel an in-flight generation/tool-execution request by request_id or task_id."""
+    ids = await _extract_cancel_ids(request)
+    if not ids:
+        raise HTTPException(status_code=400, detail="Missing 'request_id' or 'task_id'.")
+    return await _cancel_ids(ids)
+
+
+@router.post("/v1/chat/requests/{request_id}/cancel")
+@router.delete("/v1/chat/requests/{request_id}")
+async def cancel_chat_request(request: Request, request_id: str):
+    """Explicitly cancel an in-flight chat generation request by ID."""
+    ids = await _extract_cancel_ids(request, path_id=request_id)
+    if not ids:
+        raise HTTPException(status_code=400, detail="Missing 'request_id'.")
+    return await _cancel_ids(ids)
 
 def _resolve_mcp_call_target(body: dict, mcp_header: Optional[str]) -> tuple[str, dict]:
     """Resolves (server_name, server_config) for POST /v1/mcp/call from body or X-MCP-Servers."""
@@ -153,6 +243,10 @@ async def call_mcp_tool(request: Request):
             raise HTTPException(status_code=400, detail="'timeout' must be between 0 and 660 seconds.")
 
     server_name, server_config = _resolve_mcp_call_target(body, request.headers.get("x-mcp-servers"))
+    request_id = (request.headers.get("x-request-id") or "").strip() or None
+    current_task = asyncio.current_task()
+    if request_id and active_requests.register(request_id, current_task) is None:
+        return JSONResponse(status_code=499, content={"error": "Request cancelled", "isError": True})
 
     manager = MCPConnectionManager()
     try:
@@ -163,12 +257,17 @@ async def call_mcp_tool(request: Request):
                 detail=f"Could not create transport for server '{server_name}'. Check 'url'/'type'.",
             )
         return await manager.call_tool_on_server(server_name, tool_name, arguments, timeout=timeout)
+    except asyncio.CancelledError:
+        logger.info(f"🛑 Direct /v1/mcp/call '{tool_name}' on '{server_name}' explicitly cancelled")
+        return JSONResponse(status_code=499, content={"error": "Request cancelled", "isError": True})
     except HTTPException:
         raise
     except Exception as e:
         logger.error(f"Error calling MCP tool '{tool_name}' on '{server_name}': {e}", exc_info=True)
         raise HTTPException(status_code=500, detail=str(e))
     finally:
+        if request_id:
+            active_requests.unregister(request_id, current_task)
         await manager.close()
 
 
@@ -214,18 +313,25 @@ async def handle_generate_content(model_name: str, request: Request):
 
     mcp_header = request.headers.get("x-mcp-servers")
     excluded_header = request.headers.get("x-mcp-excluded-tools")
-    
+    request_id = (request.headers.get("x-request-id") or "").strip() or None
+    current_task = asyncio.current_task()
+    if request_id and active_requests.register(request_id, current_task) is None:
+        return JSONResponse(status_code=499, content={"error": {"code": 499, "message": "Request cancelled"}})
+
     manager, parsed_config = MCPConnectionManager.from_http_headers(mcp_header, excluded_header)
     try:
         await manager.connect_all_from_config(parsed_config, ignore_connection_errors=True)
-        
+
         payload = await request.json()
         client, contents, config = _initialize_client_and_config(api_key, base_url, payload, manager.mcp_declarations)
-        
+
         response_obj = await generate_content_loop(client, model_name, contents, config, manager.adapters_map)
         from gemini_mcp_relay.formatters import convert_bytes_to_b64
         response_dict = response_obj.model_dump(exclude_none=True, by_alias=True)
         return convert_bytes_to_b64(response_dict)
+    except asyncio.CancelledError:
+        logger.info(f"🛑 GenerateContent request '{request_id}' explicitly cancelled")
+        return JSONResponse(status_code=499, content={"error": {"code": 499, "message": "Request cancelled"}})
     except Exception as e:
         logger.error(f"Error during generation: {e}", exc_info=True)
         return {
@@ -241,10 +347,14 @@ async def handle_generate_content(model_name: str, request: Request):
             ]
         }
     finally:
+        if request_id:
+            active_requests.unregister(request_id, current_task)
         await manager.close()
 
 async def with_heartbeat(generator, interval: float = 10.0):
-    """Wraps an async generator to yield SSE comment pings (: ping\\n\\n) if no data is produced for interval seconds."""
+    """Wraps an async generator to yield SSE comment pings (: ping\\n\\n) if no data is produced for interval seconds.
+    Note: does NOT cancel `producer` on plain client disconnect so transient network drops do not kill tool loops;
+    explicit cancellation cancels the `producer` task directly via ActiveRequestRegistry."""
     queue: asyncio.Queue = asyncio.Queue()
     done = object()
 
@@ -252,6 +362,8 @@ async def with_heartbeat(generator, interval: float = 10.0):
         try:
             async for item in generator:
                 await queue.put(item)
+        except asyncio.CancelledError:
+            raise
         except Exception as e:
             await queue.put(e)
         finally:
@@ -270,7 +382,10 @@ async def with_heartbeat(generator, interval: float = 10.0):
         except asyncio.TimeoutError:
             yield ": ping\n\n"
 
-    await task
+    try:
+        await task
+    except asyncio.CancelledError:
+        pass
 
 async def handle_stream_generate_content(model_name: str, request: Request):
     api_key = request.headers.get("x-goog-api-key")
@@ -281,10 +396,14 @@ async def handle_stream_generate_content(model_name: str, request: Request):
 
     mcp_header = request.headers.get("x-mcp-servers")
     excluded_header = request.headers.get("x-mcp-excluded-tools")
-    
+    request_id = (request.headers.get("x-request-id") or "").strip() or None
+
     payload = await request.json()
 
     async def event_generator():
+        current_task = asyncio.current_task()
+        if request_id and active_requests.register(request_id, current_task) is None:
+            return
         manager, parsed_config = MCPConnectionManager.from_http_headers(mcp_header, excluded_header)
         from gemini_mcp_relay.formatters import convert_bytes_to_b64
         client = None
@@ -301,6 +420,9 @@ async def handle_stream_generate_content(model_name: str, request: Request):
                     chunk_dict["modelVersion"] = routed_state["model"]
                 convert_bytes_to_b64(chunk_dict)
                 yield f"data: {json.dumps(chunk_dict, ensure_ascii=False)}\n\n"
+        except asyncio.CancelledError:
+            logger.info(f"🛑 StreamGenerateContent request '{request_id}' explicitly cancelled")
+            raise
         except Exception as e:
             logger.error(f"Error during streaming generation: {e}", exc_info=True)
             synthetic_error_chunk = {
@@ -319,6 +441,8 @@ async def handle_stream_generate_content(model_name: str, request: Request):
             error_json = {"error": {"code": 500, "message": str(e), "status": "INTERNAL"}}
             yield f"data: {json.dumps(error_json, ensure_ascii=False)}\n\n"
         finally:
+            if request_id:
+                active_requests.unregister(request_id, current_task)
             if client is not None and hasattr(client.aio, "aclose"):
                 try:
                     await client.aio.aclose()
@@ -437,9 +561,13 @@ async def handle_openai_chat_completions(request: Request, full_path: str):
 
     is_stream = bool(payload.get("stream"))
     http_client = get_proxy_client()
+    request_id = (request.headers.get("x-request-id") or "").strip() or None
 
     if is_stream:
         async def event_generator():
+            current_task = asyncio.current_task()
+            if request_id and active_requests.register(request_id, current_task) is None:
+                return
             manager, parsed_config = MCPConnectionManager.from_http_headers(mcp_header, excluded_header)
             try:
                 await manager.connect_all_from_config(parsed_config, ignore_connection_errors=True)
@@ -453,6 +581,9 @@ async def handle_openai_chat_completions(request: Request, full_path: str):
                 ):
                     yield f"data: {json.dumps(chunk_dict, ensure_ascii=False)}\n\n"
                 yield "data: [DONE]\n\n"
+            except asyncio.CancelledError:
+                logger.info(f"🛑 OpenAI streaming request '{request_id}' explicitly cancelled")
+                raise
             except OpenAIUpstreamError as e:
                 logger.error(f"Upstream OpenAI error: {e}", exc_info=True)
                 err_payload = e.body if isinstance(e.body, dict) and "error" in e.body else {
@@ -466,9 +597,15 @@ async def handle_openai_chat_completions(request: Request, full_path: str):
                 yield f"data: {json.dumps(err_payload, ensure_ascii=False)}\n\n"
                 yield "data: [DONE]\n\n"
             finally:
+                if request_id:
+                    active_requests.unregister(request_id, current_task)
                 await manager.close()
 
         return StreamingResponse(with_heartbeat(event_generator(), interval=10.0), media_type="text/event-stream")
+
+    current_task = asyncio.current_task()
+    if request_id and active_requests.register(request_id, current_task) is None:
+        return JSONResponse(status_code=499, content={"error": {"message": "Request cancelled", "type": "cancelled", "code": 499}})
 
     manager, parsed_config = MCPConnectionManager.from_http_headers(mcp_header, excluded_header)
     try:
@@ -486,6 +623,12 @@ async def handle_openai_chat_completions(request: Request, full_path: str):
             if k.lower() in ("x-routed-model", "x-routed-proxy", "retry-after")
         }
         return JSONResponse(status_code=status_code, content=resp_data, headers=safe_headers)
+    except asyncio.CancelledError:
+        logger.info(f"🛑 OpenAI non-streaming request '{request_id}' explicitly cancelled")
+        return JSONResponse(
+            status_code=499,
+            content={"error": {"message": "Request cancelled", "type": "cancelled", "code": 499}},
+        )
     except Exception as e:
         logger.error(f"Error during OpenAI generation: {e}", exc_info=True)
         return JSONResponse(
@@ -493,6 +636,8 @@ async def handle_openai_chat_completions(request: Request, full_path: str):
             content={"error": {"message": str(e), "type": "server_error", "code": 500}},
         )
     finally:
+        if request_id:
+            active_requests.unregister(request_id, current_task)
         await manager.close()
 
 @router.on_event("shutdown")
@@ -567,12 +712,19 @@ async def _run_background_generation(
     excluded_header: Optional[str],
     payload: dict,
     protocol: str = "gemini",
+    request_id: Optional[str] = None,
 ):
     """Executes the AI model and tool calling in background, writing chunks to the task buffer."""
     manager = None
     client = None
     routed_state: dict[str, str] = {}
+    current_task = asyncio.current_task()
+    if current_task is not None and task.worker_task is None:
+        task.worker_task = current_task
     try:
+        if task.cancelled:
+            task.complete()
+            return
         # Must stay inside the try: this runs detached, so an exception escaping from here would
         # leave the task incomplete and the client waiting forever.
         manager, parsed_config = MCPConnectionManager.from_http_headers(mcp_header or "", excluded_header or "")
@@ -609,15 +761,25 @@ async def _run_background_generation(
                 convert_bytes_to_b64(chunk_dict)
                 task.add_chunk(chunk_dict)
 
-        if len(task.chunks) == 0 and not task.steered:
+        if len(task.chunks) == 0 and not task.steered and not task.cancelled:
             raise RuntimeError("Upstream model returned an empty response.")
 
         task.complete()
-        if task.steered:
+        if task.cancelled:
+            logger.info(f"🛑 [TaskStore] Task '{task.task_id}' cancelled explicitly ({len(task.chunks)} chunks cached)")
+        elif task.steered:
             logger.info(f"🛑 [TaskStore] Task '{task.task_id}' stopped gracefully at boundary ({len(task.chunks)} chunks cached)")
         else:
             logger.info(f"✅ [TaskStore] Task '{task.task_id}' finished successfully ({len(task.chunks)} chunks cached)")
+    except asyncio.CancelledError:
+        logger.info(f"🛑 [TaskStore] Task '{task.task_id}' cancelled explicitly during execution")
+        task.cancelled = True
+        task.complete()
     except Exception as e:
+        if task.cancelled:
+            logger.info(f"🛑 [TaskStore] Task '{task.task_id}' ended during cancel: {e}")
+            task.complete()
+            return
         if task.steered:
             logger.info(f"🛑 [TaskStore] Task '{task.task_id}' ended during steer: {e}")
             task.complete()
@@ -644,6 +806,9 @@ async def _run_background_generation(
         task.add_chunk(synthetic_error_chunk)
         task.fail(err_msg)
     finally:
+        if request_id and request_id != task.task_id:
+            active_requests.unregister(request_id, current_task)
+        active_requests.unregister(task.task_id, current_task)
         if client is not None and hasattr(client.aio, "aclose"):
             try:
                 await client.aio.aclose()
@@ -697,26 +862,40 @@ async def websocket_generate(websocket: WebSocket):
             excluded_header = init_data.get("mcp_excluded_tools")
             payload = init_data.get("payload", {})
             protocol = init_data.get("protocol") or init_data.get("provider_type") or "gemini"
+            request_id = init_data.get("request_id")
 
             if not api_key and protocol != "openai":
                 await websocket.send_json({"type": "error", "message": "Missing 'api_key'"})
                 await websocket.close(code=1008)
                 return
 
-            task.is_started = True
-            # Start detached background execution
-            asyncio.create_task(
-                _run_background_generation(
-                    task=task,
-                    api_key=api_key or "",
-                    base_url=base_url,
-                    model_name=model_name,
-                    mcp_header=mcp_header,
-                    excluded_header=excluded_header,
-                    payload=payload,
-                    protocol=protocol,
+            if (
+                task.cancelled
+                or active_requests.is_cancelled(task_id)
+                or (request_id and active_requests.is_cancelled(request_id))
+            ):
+                task.cancelled = True
+                task.complete()
+            else:
+                task.is_started = True
+                # Start detached background execution (never cancelled on plain WS disconnect)
+                worker = asyncio.create_task(
+                    _run_background_generation(
+                        task=task,
+                        api_key=api_key or "",
+                        base_url=base_url,
+                        model_name=model_name,
+                        mcp_header=mcp_header,
+                        excluded_header=excluded_header,
+                        payload=payload,
+                        protocol=protocol,
+                        request_id=request_id,
+                    )
                 )
-            )
+                task.worker_task = worker
+                active_requests.register(task_id, worker)
+                if request_id and request_id != task_id:
+                    active_requests.register(request_id, worker)
 
         # 2. Concurrently stream chunks to client while listening for ACK / ping messages
         last_sent_index = int(init_data.get("resume_from_index", 0))
@@ -770,7 +949,9 @@ async def websocket_generate(websocket: WebSocket):
                         "total_chunks": len(task.chunks),
                         "error": task.error
                     }
-                    if task.steered:
+                    if task.cancelled:
+                        done_payload["stopped_reason"] = "cancelled"
+                    elif task.steered:
                         done_payload["stopped_reason"] = "steered"
                     await websocket.send_json(done_payload)
                     # Keep sender alive waiting for final ack
@@ -803,6 +984,11 @@ async def websocket_generate(websocket: WebSocket):
                         task.request_stop(steered=True)
                         logger.info(f"🛑 [TaskStore] Graceful steer requested for task '{task_id}'")
                         await websocket.send_json({"type": "steering", "task_id": task_id})
+                elif msg_type == "cancel":
+                    if not task.is_completed:
+                        task.request_cancel()
+                        logger.info(f"🛑 [TaskStore] Explicit cancel requested over WS for task '{task_id}'")
+                        await websocket.send_json({"type": "cancelling", "task_id": task_id})
                 elif msg_type == "ping":
                     await websocket.send_json({"type": "pong"})
             

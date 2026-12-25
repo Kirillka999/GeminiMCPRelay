@@ -517,22 +517,28 @@ async def stream_openai_chat_completions_loop(
             for i, tc in enumerate(ordered_tool_calls)
         ]
         tool_results_by_idx: dict[int, dict] = {}
-        for fut in asyncio.as_completed(tasks):
-            idx, meta, resp_dict, tool_msg = await fut
-            tool_results_by_idx[idx] = tool_msg
-            yield {
-                "id": turn_stream_id,
-                "object": "chat.completion.chunk",
-                "created": turn_created,
-                "model": last_model,
-                "choices": [{"index": 0, "delta": {}, "finish_reason": None}],
-                "mcp_events": [{
-                    "type": "tool_result",
-                    "id": meta["id"],
-                    "name": meta["name"],
-                    "response": resp_dict,
-                }],
-            }
+        try:
+            for fut in asyncio.as_completed(tasks):
+                idx, meta, resp_dict, tool_msg = await fut
+                tool_results_by_idx[idx] = tool_msg
+                yield {
+                    "id": turn_stream_id,
+                    "object": "chat.completion.chunk",
+                    "created": turn_created,
+                    "model": last_model,
+                    "choices": [{"index": 0, "delta": {}, "finish_reason": None}],
+                    "mcp_events": [{
+                        "type": "tool_result",
+                        "id": meta["id"],
+                        "name": meta["name"],
+                        "response": resp_dict,
+                    }],
+                }
+        finally:
+            for t in tasks:
+                if not t.done():
+                    t.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
 
         if stop_event and stop_event.is_set():
             yield {

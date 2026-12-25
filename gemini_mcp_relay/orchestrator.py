@@ -232,6 +232,7 @@ async def _anext_or_stop(aiter, stop_event: asyncio.Event | None):
 
     next_task = asyncio.create_task(aiter.__anext__())
     stop_task = asyncio.create_task(stop_event.wait())
+    current_task = asyncio.current_task()
     try:
         done, pending = await asyncio.wait(
             {next_task, stop_task},
@@ -241,8 +242,11 @@ async def _anext_or_stop(aiter, stop_event: asyncio.Event | None):
             task.cancel()
             try:
                 await task
-            except (asyncio.CancelledError, StopAsyncIteration):
+            except StopAsyncIteration:
                 pass
+            except asyncio.CancelledError:
+                if current_task is not None and hasattr(current_task, "cancelling") and current_task.cancelling():
+                    raise
         if stop_task in done and next_task not in done:
             return False, None
         try:
@@ -415,21 +419,27 @@ async def stream_generate_content_loop(
                 asyncio.create_task(execute_single_tool(fc, adapters_map, local_tools, interceptor))
                 for fc in function_calls_to_process
             ]
-            for fut in asyncio.as_completed(tasks):
-                single_part = await fut
-                response_parts.append(single_part)
-                # Yield synthetic chunk immediately with this individual tool result
-                yield types.GenerateContentResponse(
-                    candidates=[
-                        types.Candidate(
-                            index=0,
-                            content=types.Content(
-                                role="model",
-                                parts=[single_part]
+            try:
+                for fut in asyncio.as_completed(tasks):
+                    single_part = await fut
+                    response_parts.append(single_part)
+                    # Yield synthetic chunk immediately with this individual tool result
+                    yield types.GenerateContentResponse(
+                        candidates=[
+                            types.Candidate(
+                                index=0,
+                                content=types.Content(
+                                    role="model",
+                                    parts=[single_part]
+                                )
                             )
-                        )
-                    ]
-                )
+                        ]
+                    )
+            finally:
+                for t in tasks:
+                    if not t.done():
+                        t.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
 
         if stop_event and stop_event.is_set():
             break
