@@ -300,7 +300,13 @@ async def stream_generate_content_loop(
 
             function_calls_to_process = []
             model_parts_this_turn = []
-            chunks_this_turn = []
+            chunk_count = 0
+            # Chunks go to the client as they arrive, except for:
+            # - leading empty ones: an empty turn is retried, so nothing of it may be sent yet;
+            # - everything from the first function call on: tools run only after the turn ends, and
+            #   if it fails midway the client must not be left with a call that has no response.
+            held_chunks = []
+            has_meaningful_output = False
             stream_iter = response_stream.__aiter__()
             try:
                 while True:
@@ -310,12 +316,24 @@ async def stream_generate_content_loop(
                     has_item, chunk = await _anext_or_stop(stream_iter, effective_stop)
                     if not has_item:
                         break
-                    chunks_this_turn.append(chunk)
+                    chunk_count += 1
+                    chunk_parts = []
                     if chunk.candidates and chunk.candidates[0].content and chunk.candidates[0].content.parts:
-                        model_parts_this_turn.extend(chunk.candidates[0].content.parts)
+                        chunk_parts = chunk.candidates[0].content.parts
+                        model_parts_this_turn.extend(chunk_parts)
 
                     if chunk.function_calls:
                         function_calls_to_process.extend(chunk.function_calls)
+
+                    if not has_meaningful_output:
+                        has_meaningful_output = any(_is_part_meaningful(p) for p in chunk_parts)
+
+                    held_chunks.append(chunk)
+                    can_send = has_meaningful_output or not fix_gemini_empty_response
+                    if can_send and not function_calls_to_process:
+                        for held_chunk in held_chunks:
+                            yield held_chunk
+                        held_chunks.clear()
 
                     if stop_event and stop_event.is_set() and not function_calls_to_process:
                         break
@@ -347,9 +365,6 @@ async def stream_generate_content_loop(
 
         # Workaround for Gemini empty response bug (0 chunks, empty parts, empty/whitespace text, etc.)
         is_empty_response = False
-        has_meaningful_output = bool(function_calls_to_process) or any(
-            _is_part_meaningful(p) for p in model_parts_this_turn
-        )
         if not has_meaningful_output and stop_event and stop_event.is_set():
             return
         if fix_gemini_empty_response and not has_meaningful_output:
@@ -357,7 +372,7 @@ async def stream_generate_content_loop(
                 retry_count += 1
                 is_empty_response = True
                 logger.warning(
-                    f"Empty response received from Gemini API in stream (chunks={len(chunks_this_turn)}, parts={len(model_parts_this_turn)}). "
+                    f"Empty response received from Gemini API in stream (chunks={chunk_count}, parts={len(model_parts_this_turn)}). "
                     f"Retrying ({retry_count}/{max_retries})..."
                 )
             else:
@@ -385,8 +400,8 @@ async def stream_generate_content_loop(
 
         retry_count = 0
 
-        for chunk in chunks_this_turn:
-            yield chunk
+        for held_chunk in held_chunks:
+            yield held_chunk
 
         if not function_calls_to_process:
             break
