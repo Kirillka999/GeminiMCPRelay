@@ -121,6 +121,18 @@ def _parse_error_response(resp: httpx.Response, raw_bytes: bytes) -> dict:
     }
 
 
+def _is_openai_message_meaningful(message: dict) -> bool:
+    """
+    Return True if an OpenAI message or stream delta contains non-whitespace text or non-text payload.
+    OpenAI counterpart of `_is_part_meaningful`: reasoning counts as output there too.
+    """
+    for key in ("content", "reasoning_content", "reasoning", "thought", "refusal"):
+        value = message.get(key)
+        if value.strip() if isinstance(value, str) else value:
+            return True
+    return any(message.get(key) for key in ("tool_calls", "function_call", "images", "audio"))
+
+
 async def openai_chat_completions_loop(
     http_client: httpx.AsyncClient,
     target_url: str,
@@ -137,6 +149,8 @@ async def openai_chat_completions_loop(
     working_payload = dict(payload)
     working_payload["stream"] = False
     messages = list(working_payload.get("messages") or [])
+    retry_count = 0
+    max_retries = 5
 
     turn = 0
     while max_turns is None or turn < max_turns:
@@ -160,10 +174,36 @@ async def openai_chat_completions_loop(
             }, dict(resp.headers)
 
         choices = data.get("choices") or []
-        if not choices:
-            return resp.status_code, data, dict(resp.headers)
+        message = (choices[0].get("message") or {}) if choices else {}
 
-        message = choices[0].get("message") or {}
+        # Same empty response workaround as in the Gemini loop
+        if not _is_openai_message_meaningful(message):
+            # An error reported with HTTP 200 is not an empty response: pass it on as is
+            if data.get("error") or (choices and choices[0].get("error")):
+                return resp.status_code, data, dict(resp.headers)
+            if retry_count < max_retries:
+                retry_count += 1
+                turn -= 1
+                logger.warning(f"Empty response received from OpenAI-compatible API. Retrying ({retry_count}/{max_retries})...")
+                continue
+            logger.error("Max retries reached for empty response workaround (OpenAI).")
+            return 200, {
+                "id": data.get("id") or f"chatcmpl-{uuid.uuid4().hex[:12]}",
+                "object": "chat.completion",
+                "created": data.get("created") or int(time.time()),
+                "model": data.get("model") or working_payload.get("model", ""),
+                "choices": [{
+                    "index": 0,
+                    "message": {
+                        "role": "assistant",
+                        "content": f"⚠️ **Error generating response:** Upstream model returned an empty response after {max_retries} retries.",
+                    },
+                    "finish_reason": "stop",
+                }],
+            }, dict(resp.headers)
+
+        retry_count = 0
+
         tool_calls = message.get("tool_calls") or []
         if not tool_calls:
             return resp.status_code, data, dict(resp.headers)
@@ -218,6 +258,8 @@ async def stream_openai_chat_completions_loop(
     messages = list(working_payload.get("messages") or [])
     fallback_stream_id = f"chatcmpl-{uuid.uuid4().hex[:12]}"
     last_model = str(working_payload.get("model") or "")
+    retry_count = 0
+    max_retries = 5
 
     turn = 0
     while max_turns is None or turn < max_turns:
@@ -235,6 +277,10 @@ async def stream_openai_chat_completions_loop(
         turn_stream_id = fallback_stream_id
         turn_created = int(time.time())
         emitted_finish = False
+        # Leading empty chunks are held back until the turn proves to be non-empty: an empty turn
+        # is retried, which is impossible once something has been sent to the client.
+        held_chunks: list[dict] = []
+        has_meaningful_output = False
 
         req = http_client.build_request("POST", target_url, headers=headers, json=working_payload)
         resp = await http_client.send(req, stream=True)
@@ -250,6 +296,7 @@ async def stream_openai_chat_completions_loop(
             def _process_sse_line(raw_line: str) -> dict | None:
                 nonlocal turn_stream_id, turn_created, last_model, turn_text, turn_reasoning
                 nonlocal turn_has_reasoning_content, turn_finish_reason, emitted_finish, saw_done
+                nonlocal has_meaningful_output
                 line = raw_line.strip()
                 if not line or line.startswith(":") or not line.startswith("data:"):
                     return None
@@ -268,7 +315,7 @@ async def stream_openai_chat_completions_loop(
                 if not isinstance(chunk, dict):
                     return None
 
-                if "error" in chunk and "choices" not in chunk:
+                if chunk.get("error") and not chunk.get("choices"):
                     raise OpenAIUpstreamError(502, chunk)
 
                 if chunk.get("id"):
@@ -287,6 +334,12 @@ async def stream_openai_chat_completions_loop(
                 choice = choices[0]
                 delta = choice.get("delta") or {}
                 finish_reason = choice.get("finish_reason")
+
+                if not has_meaningful_output:
+                    # An error inside a regular chunk is not an empty response: the client must see it
+                    has_meaningful_output = bool(
+                        chunk.get("error") or choice.get("error")
+                    ) or _is_openai_message_meaningful(delta)
 
                 if isinstance(delta.get("content"), str):
                     turn_text += delta["content"]
@@ -354,7 +407,11 @@ async def stream_openai_chat_completions_loop(
                     line, buffer = buffer.split("\n", 1)
                     fwd = _process_sse_line(line)
                     if fwd is not None:
-                        yield fwd
+                        held_chunks.append(fwd)
+                    if has_meaningful_output:
+                        for held_chunk in held_chunks:
+                            yield held_chunk
+                        held_chunks.clear()
                     if saw_done:
                         break
                     if stop_event and stop_event.is_set() and not turn_tool_calls:
@@ -368,11 +425,39 @@ async def stream_openai_chat_completions_loop(
                 if buffer.strip():
                     fwd = _process_sse_line(buffer)
                     if fwd is not None:
-                        yield fwd
+                        held_chunks.append(fwd)
         finally:
             await resp.aclose()
 
-        if stopped_mid_text or (stop_event and stop_event.is_set() and not turn_tool_calls):
+        stopped = stopped_mid_text or bool(stop_event and stop_event.is_set() and not turn_tool_calls)
+
+        # Same empty response workaround as in the Gemini loop
+        if not has_meaningful_output and not stopped:
+            if retry_count < max_retries:
+                retry_count += 1
+                turn -= 1
+                logger.warning(f"Empty response received from OpenAI-compatible API in stream. Retrying ({retry_count}/{max_retries})...")
+                continue
+            logger.error("Max retries reached for empty response workaround in stream (OpenAI).")
+            yield {
+                "id": turn_stream_id,
+                "object": "chat.completion.chunk",
+                "created": turn_created,
+                "model": last_model,
+                "choices": [{
+                    "index": 0,
+                    "delta": {"content": f"\n\n⚠️ **Error generating response:** Upstream model returned an empty response after {max_retries} retries."},
+                    "finish_reason": "stop",
+                }],
+            }
+            return
+
+        retry_count = 0
+
+        for held_chunk in held_chunks:
+            yield held_chunk
+
+        if stopped:
             if not emitted_finish:
                 yield {
                     "id": turn_stream_id,
